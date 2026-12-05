@@ -339,6 +339,63 @@ function getCurrentSong() {
     return state.songs[state.currentIndex] || null;
 }
 
+const stateListeners = new Set();
+
+export function getPlayerSnapshot() {
+    const song = getCurrentSong();
+    const audio = elements.audio || null;
+    const isPlaying = Boolean(audio && !audio.paused && !audio.ended);
+    const duration = (audio && Number.isFinite(audio.duration) && audio.duration > 0)
+        ? audio.duration
+        : (song?.duration || 0);
+    const currentTime = (audio && Number.isFinite(audio.currentTime)) ? audio.currentTime : 0;
+
+    return {
+        track: {
+            id: song ? (song.file_unique_id || song.file_id || '') : '',
+            fileId: song?.file_id || '',
+            title: song ? (song.title || 'Untitled') : (elements.nowTitle?.textContent || 'No Song Loaded'),
+            artist: song ? (song.performer || 'Unknown Artist') : (elements.nowArtist?.textContent || 'Ready to play'),
+            duration: song?.duration || duration || 0
+        },
+        isPlaying,
+        isSeeking: Boolean(state.isSeeking),
+        currentTime,
+        duration,
+        shuffle: Boolean(state.isShuffle),
+        repeat: state.repeatMode || 'off',
+        queueOpen: Boolean(state.isQueueOpen),
+        volume: state.isMuted ? 0 : (Number.isFinite(state.volume) ? state.volume : 1),
+        isMuted: Boolean(state.isMuted),
+        currentIndex: state.currentIndex,
+        songCount: Array.isArray(state.songs) ? state.songs.length : 0
+    };
+}
+
+export function subscribePlayerState(listener) {
+    if (typeof listener !== 'function') return () => {};
+    stateListeners.add(listener);
+    return () => {
+        stateListeners.delete(listener);
+    };
+}
+
+function notifyStateChange(reason = 'state') {
+    const snapshot = getPlayerSnapshot();
+    stateListeners.forEach((listener) => {
+        try {
+            listener(snapshot, reason);
+        } catch (err) {
+            console.warn('Player state listener error:', err);
+        }
+    });
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('healers:statechange', {
+            detail: { reason, state: snapshot }
+        }));
+    }
+}
+
 function updateRangeStyle(slider) {
     const percent = ((slider.value - slider.min) / (slider.max - slider.min)) * 100;
     slider.style.background = `linear-gradient(to right, rgba(255, 255, 255, 0.9) ${percent}%, rgba(255, 255, 255, 0.2) ${percent}%)`;
@@ -377,6 +434,7 @@ function updateNowPlaying(song) {
             elements.albumArtPlaceholder.innerHTML = '';
         }
     }
+    notifyStateChange('track');
 }
 
 // Bolt Optimization: O(1) initial swap for shuffle starting element avoids O(N) array scans
@@ -414,6 +472,7 @@ function toggleShuffle() {
         elements.shuffleButton.setAttribute('aria-label', state.isShuffle ? 'Shuffle on' : 'Shuffle off');
     }
     if (state.isQueueOpen) renderQueueList();
+    notifyStateChange('shuffle');
 }
 
 function cycleRepeatMode() {
@@ -445,6 +504,7 @@ function cycleRepeatMode() {
         elements.repeatButton.setAttribute('aria-pressed', String(isActive));
         elements.repeatButton.setAttribute('aria-label', ariaLabelText);
     }
+    notifyStateChange('repeat');
 }
 
 let progressAnimationFrame = null;
@@ -830,6 +890,7 @@ function playArtistSongs(artist, isShuffle = false) {
         const startIdx = randomInt(state.songs.length);
         startSong(startIdx);
         showToast(`Shuffling "${artist.name}"`);
+        notifyStateChange('shuffle');
     } else {
         startSong(0);
         showToast(`Playing "${artist.name}"`);
@@ -849,6 +910,7 @@ function addArtistSongsToQueue(artist) {
         }
     });
     if (state.isQueueOpen) renderQueueList();
+    notifyStateChange('queue');
     showToast(`Added ${artist.songs.length} track(s) by ${artist.name} to queue`);
 }
 
@@ -858,6 +920,7 @@ function addSongToQueue(song) {
         state.songs.push(song);
     }
     if (state.isQueueOpen) renderQueueList();
+    notifyStateChange('queue');
     showToast(`Added "${song.title || 'Track'}" to queue`);
 }
 
@@ -1670,6 +1733,7 @@ function shufflePlaylist(playlist) {
     if (elements.shuffleButton) elements.shuffleButton.classList.add('active');
     const randomIdx = randomInt(state.songs.length);
     startSong(randomIdx);
+    notifyStateChange('shuffle');
     showToast(`Shuffling "${playlist.title}"`);
 }
 
@@ -1962,6 +2026,7 @@ function toggleQueue() {
     if (state.isQueueOpen) {
         renderQueueList();
     }
+    notifyStateChange('queueOpen');
 }
 
 function renderQueueList() {
@@ -2007,12 +2072,14 @@ function setVolume(val) {
         if (elements.audio) elements.audio.muted = false;
     }
     updateVolumeIcon();
+    notifyStateChange('volume');
 }
 
 function toggleMute() {
     state.isMuted = !state.isMuted;
     if (elements.audio) elements.audio.muted = state.isMuted;
     updateVolumeIcon();
+    notifyStateChange('volume');
 }
 
 function updateVolumeIcon() {
@@ -2124,13 +2191,14 @@ function updatePlayButton() {
     if (state.isSongsOverlayOpen) {
         updateSongsListPlaybackState();
     }
+    notifyStateChange('playback');
 }
 
 function updateProgress() {
     if (state.isSeeking) return;
 
-    const duration = elements.audio.duration || getCurrentSong()?.duration || 0;
-    const current = elements.audio.currentTime || 0;
+    const duration = elements.audio?.duration || getCurrentSong()?.duration || 0;
+    const current = elements.audio?.currentTime || 0;
     const percent = duration ? (current / duration) * 100 : 0;
 
     const currentFormatted = formatDuration(current);
@@ -2143,6 +2211,7 @@ function updateProgress() {
     }
     if (elements.currentTime) elements.currentTime.textContent = currentFormatted;
     if (elements.totalTime) elements.totalTime.textContent = totalFormatted;
+    notifyStateChange('progress');
 }
 
 function seekToProgress() {
@@ -2154,9 +2223,46 @@ function seekToProgress() {
     updateProgress();
 }
 
+export function setSeekingPreview(isSeeking, previewSeconds = null) {
+    state.isSeeking = Boolean(isSeeking);
+    if (!state.isSeeking) {
+        updateProgress();
+        return;
+    }
+    const duration = elements.audio?.duration || getCurrentSong()?.duration || 0;
+    if (Number.isFinite(previewSeconds) && duration > 0) {
+        const clamped = Math.max(0, Math.min(duration, previewSeconds));
+        const percent = (clamped / duration) * 100;
+        const currentFormatted = formatDuration(clamped);
+        const totalFormatted = formatDuration(duration);
+        if (elements.progressBar) {
+            elements.progressBar.value = String(percent);
+            elements.progressBar.setAttribute('aria-valuetext', `${currentFormatted} of ${totalFormatted}`);
+            updateRangeStyle(elements.progressBar);
+        }
+        if (elements.currentTime) elements.currentTime.textContent = currentFormatted;
+    }
+}
+
+export function seekToSeconds(seconds) {
+    const audio = elements.audio;
+    const duration = (audio && Number.isFinite(audio.duration) && audio.duration > 0)
+        ? audio.duration
+        : (getCurrentSong()?.duration || 0);
+    if (!audio || !duration || !Number.isFinite(seconds)) {
+        state.isSeeking = false;
+        return;
+    }
+    const clamped = Math.max(0, Math.min(duration, seconds));
+    audio.currentTime = clamped;
+    state.isSeeking = false;
+    updateProgress();
+}
+
 export async function loadSongs() {
     if (elements.nowTitle) elements.nowTitle.textContent = 'Loading songs...';
     if (elements.nowArtist) elements.nowArtist.textContent = 'Connecting to library';
+    notifyStateChange('loading');
 
     try {
         const response = await fetch('/api/songs', {
@@ -2178,6 +2284,7 @@ export async function loadSongs() {
         } else {
             if (elements.nowTitle) elements.nowTitle.textContent = 'No songs found';
             if (elements.nowArtist) elements.nowArtist.textContent = 'Library empty';
+            notifyStateChange('catalog');
         }
         if (state.isSearchOverlayOpen) {
             performSearch(state.searchQuery);
@@ -2205,6 +2312,7 @@ export async function loadSongs() {
     } catch (error) {
         if (elements.nowTitle) elements.nowTitle.textContent = 'Error loading songs';
         if (elements.nowArtist) elements.nowArtist.textContent = error.message || 'Check channel source';
+        notifyStateChange('error');
     }
 }
 
@@ -3306,6 +3414,8 @@ function bindEvents() {
     elements.audio.addEventListener('ended', handleTrackEnded);
     elements.audio.addEventListener('timeupdate', updateProgress);
     elements.audio.addEventListener('loadedmetadata', updateProgress);
+    elements.audio.addEventListener('durationchange', updateProgress);
+    elements.audio.addEventListener('seeked', updateProgress);
 
     // Global Search Event Listeners
     if (elements.searchButton) {
@@ -3420,6 +3530,9 @@ function bindEvents() {
 
         if (e.code === 'Space') {
             e.preventDefault();
+            if (typeof window !== 'undefined') {
+                window.Healers3DHost?.triggerButtonFeedback?.('playPause');
+            }
             togglePlayPause();
         } else if (e.code === 'ArrowLeft') {
             if (elements.audio) {
@@ -3443,10 +3556,30 @@ function init() {
     loadSongs();
 }
 
+export const playerActions = {
+    togglePlayPause,
+    playNext,
+    playPrev,
+    toggleShuffle,
+    cycleRepeatMode,
+    toggleQueue,
+    setVolume,
+    toggleMute,
+    openSearchOverlay,
+    startSong,
+    seekToSeconds,
+    setSeekingPreview
+};
+
 if (typeof document !== 'undefined') {
     init();
 }
 if (typeof window !== 'undefined') {
     window.elements = elements;
     window.renderSongsList = renderSongsList;
+    window.HealersPlayer = {
+        getState: getPlayerSnapshot,
+        subscribe: subscribePlayerState,
+        actions: playerActions
+    };
 }
