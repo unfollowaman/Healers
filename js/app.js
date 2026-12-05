@@ -82,6 +82,7 @@ export const elements = typeof document !== 'undefined' ? {
     queueButton: document.querySelector('#queue-button'),
     queueContainer: document.querySelector('#queue-container'),
     queueList: document.querySelector('#queue-list'),
+    topVolumeContainer: document.querySelector('#top-volume-container'),
     muteButton: document.querySelector('#mute-button'),
     volumeIcon: document.querySelector('#volume-icon'),
     volumeBar: document.querySelector('#volume-bar'),
@@ -2029,36 +2030,328 @@ function toggleQueue() {
     notifyStateChange('queueOpen');
 }
 
-function renderQueueList() {
+export function moveQueueSong(fromIndex, toIndex, focusSelector = null) {
+    const len = state.songs.length;
+    if (
+        !Number.isInteger(fromIndex) ||
+        !Number.isInteger(toIndex) ||
+        fromIndex < 0 ||
+        fromIndex >= len ||
+        toIndex < 0 ||
+        toIndex >= len ||
+        fromIndex === toIndex
+    ) {
+        return false;
+    }
+
+    const [moved] = state.songs.splice(fromIndex, 1);
+    state.songs.splice(toIndex, 0, moved);
+
+    if (state.currentIndex === fromIndex) {
+        state.currentIndex = toIndex;
+    } else if (fromIndex < state.currentIndex && toIndex >= state.currentIndex) {
+        state.currentIndex -= 1;
+    } else if (fromIndex > state.currentIndex && toIndex <= state.currentIndex) {
+        state.currentIndex += 1;
+    }
+
+    if (state.isQueueOpen) {
+        renderQueueList(focusSelector ? { index: toIndex, selector: focusSelector } : null);
+    }
+    if (state.isSongsOverlayOpen) {
+        renderSongsList();
+    }
+    notifyStateChange('queue');
+    return true;
+}
+
+export function renderQueueList(focusTarget = null) {
     if (!elements.queueList) return;
     elements.queueList.innerHTML = '';
 
     // Bolt Optimization: Batch DOM appends via DocumentFragment.
     const fragment = document.createDocumentFragment();
+    const totalSongs = state.songs.length;
 
     state.songs.forEach((song, idx) => {
         const li = document.createElement('li');
-        li.className = `queue-item ${idx === state.currentIndex ? 'active' : ''}`;
-        li.innerHTML = `
-            <span class="queue-item-title">${song.title || 'Untitled'} - ${song.performer || 'Unknown'}</span>
-            <span class="queue-item-duration">${formatDuration(song.duration)}</span>
-        `;
-        li.addEventListener('click', () => {
+        li.className = `queue-item ${idx === state.currentIndex ? 'active' : ''}`.trim();
+        li.tabIndex = 0;
+        if (typeof li.setAttribute === 'function') {
+            li.setAttribute('data-index', String(idx));
+        }
+
+        const songTitle = song.title || 'Untitled';
+        const artistName = song.performer || 'Unknown';
+
+        const dragHandle = document.createElement('span');
+        dragHandle.className = 'queue-drag-handle';
+        dragHandle.title = 'Drag to reorder';
+        if (typeof dragHandle.setAttribute === 'function') {
+            dragHandle.setAttribute('aria-hidden', 'true');
+        }
+        dragHandle.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>';
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'queue-item-title';
+        titleSpan.textContent = `${songTitle} - ${artistName}`;
+
+        const durationSpan = document.createElement('span');
+        durationSpan.className = 'queue-item-duration';
+        durationSpan.textContent = formatDuration(song.duration);
+
+        const actionsDiv = document.createElement('div');
+        actionsDiv.className = 'queue-item-actions';
+
+        const upBtn = document.createElement('button');
+        upBtn.className = 'queue-move-btn queue-move-up-btn';
+        upBtn.type = 'button';
+        upBtn.title = 'Move up';
+        upBtn.disabled = idx === 0;
+        if (typeof upBtn.setAttribute === 'function') {
+            upBtn.setAttribute('aria-label', `Move "${songTitle}" up`);
+        }
+        upBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"></polyline></svg>';
+
+        const downBtn = document.createElement('button');
+        downBtn.className = 'queue-move-btn queue-move-down-btn';
+        downBtn.type = 'button';
+        downBtn.title = 'Move down';
+        downBtn.disabled = idx === totalSongs - 1;
+        if (typeof downBtn.setAttribute === 'function') {
+            downBtn.setAttribute('aria-label', `Move "${songTitle}" down`);
+        }
+        downBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>';
+
+        upBtn.addEventListener('click', (e) => {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+            const nextIdx = idx - 1;
+            moveQueueSong(idx, nextIdx, nextIdx === 0 ? '.queue-move-down-btn' : '.queue-move-up-btn');
+        });
+
+        downBtn.addEventListener('click', (e) => {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+            const nextIdx = idx + 1;
+            moveQueueSong(idx, nextIdx, nextIdx === totalSongs - 1 ? '.queue-move-up-btn' : '.queue-move-down-btn');
+        });
+
+        actionsDiv.appendChild(upBtn);
+        actionsDiv.appendChild(downBtn);
+
+        li.appendChild(dragHandle);
+        li.appendChild(titleSpan);
+        li.appendChild(durationSpan);
+        li.appendChild(actionsDiv);
+
+        let suppressNextClick = false;
+
+        li.addEventListener('click', (e) => {
+            if (suppressNextClick) {
+                suppressNextClick = false;
+                return;
+            }
+            if (e && e.target && typeof e.target.closest === 'function' && (e.target.closest('.queue-move-btn') || e.target.closest('.queue-drag-handle'))) {
+                return;
+            }
             startSong(idx);
         });
+
+        li.addEventListener('keydown', (e) => {
+            if (e.altKey && e.key === 'ArrowUp') {
+                e.preventDefault();
+                moveQueueSong(idx, idx - 1, '.queue-item');
+            } else if (e.altKey && e.key === 'ArrowDown') {
+                e.preventDefault();
+                moveQueueSong(idx, idx + 1, '.queue-item');
+            } else if ((e.key === 'Enter' || e.key === ' ') && e.target === li) {
+                e.preventDefault();
+                startSong(idx);
+            }
+        });
+
+        li.addEventListener('pointerdown', (e) => {
+            if (totalSongs < 2) return;
+            if (e.button !== undefined && e.button !== 0) return;
+            if (e.target && typeof e.target.closest === 'function' && e.target.closest('.queue-move-btn')) return;
+
+            const fromHandle = Boolean(e.target && typeof e.target.closest === 'function' && e.target.closest('.queue-drag-handle'));
+            if (!fromHandle && e.pointerType === 'touch') return;
+
+            const startY = e.clientY;
+            let isDragging = fromHandle;
+            let pendingTargetIdx = idx;
+
+            const activateDrag = () => {
+                if (fromHandle && typeof e.preventDefault === 'function') e.preventDefault();
+                if (li.classList) li.classList.add('is-dragging');
+                if (elements.queueList && elements.queueList.classList) {
+                    elements.queueList.classList.add('is-reordering');
+                }
+            };
+
+            if (isDragging) {
+                activateDrag();
+            }
+
+            const clearDropIndicators = (items) => {
+                for (let i = 0; i < items.length; i++) {
+                    if (items[i].classList) {
+                        items[i].classList.remove('drag-over-above', 'drag-over-below');
+                    }
+                }
+            };
+
+            const onPointerMove = (moveEvent) => {
+                if (!isDragging) {
+                    if (Math.abs(moveEvent.clientY - startY) <= 6) return;
+                    isDragging = true;
+                    activateDrag();
+                }
+
+                if (!elements.queueList || !elements.queueList.children) return;
+                const items = Array.from(elements.queueList.children);
+                clearDropIndicators(items);
+
+                let slot = items.length;
+                for (let i = 0; i < items.length; i++) {
+                    if (typeof items[i].getBoundingClientRect !== 'function') continue;
+                    const rect = items[i].getBoundingClientRect();
+                    if (moveEvent.clientY < rect.top + rect.height / 2) {
+                        slot = i;
+                        break;
+                    }
+                }
+
+                pendingTargetIdx = slot > idx ? slot - 1 : slot;
+                if (pendingTargetIdx !== idx) {
+                    if (slot < items.length && items[slot].classList) {
+                        items[slot].classList.add('drag-over-above');
+                    } else if (items.length > 0 && items[items.length - 1].classList) {
+                        items[items.length - 1].classList.add('drag-over-below');
+                    }
+                }
+
+                if (elements.queueContainer && typeof elements.queueContainer.getBoundingClientRect === 'function') {
+                    const containerRect = elements.queueContainer.getBoundingClientRect();
+                    if (moveEvent.clientY < containerRect.top + 28) {
+                        elements.queueContainer.scrollTop = Math.max(0, elements.queueContainer.scrollTop - 8);
+                    } else if (moveEvent.clientY > containerRect.bottom - 28) {
+                        elements.queueContainer.scrollTop += 8;
+                    }
+                }
+            };
+
+            const cleanup = (isCancel) => {
+                if (typeof window !== 'undefined') {
+                    window.removeEventListener('pointermove', onPointerMove);
+                    window.removeEventListener('pointerup', onPointerUp);
+                    window.removeEventListener('pointercancel', onPointerCancel);
+                }
+
+                if (li.classList) li.classList.remove('is-dragging');
+                if (elements.queueList) {
+                    if (elements.queueList.classList) elements.queueList.classList.remove('is-reordering');
+                    if (elements.queueList.children) {
+                        clearDropIndicators(Array.from(elements.queueList.children));
+                    }
+                }
+
+                if (isDragging) {
+                    suppressNextClick = true;
+                    setTimeout(() => {
+                        suppressNextClick = false;
+                    }, 0);
+                    if (!isCancel && pendingTargetIdx !== idx) {
+                        moveQueueSong(idx, pendingTargetIdx);
+                    }
+                }
+            };
+
+            const onPointerUp = () => cleanup(false);
+            const onPointerCancel = () => cleanup(true);
+
+            if (typeof window !== 'undefined') {
+                window.addEventListener('pointermove', onPointerMove);
+                window.addEventListener('pointerup', onPointerUp);
+                window.addEventListener('pointercancel', onPointerCancel);
+            }
+        });
+
         fragment.appendChild(li);
     });
     elements.queueList.appendChild(fragment);
+
+    if (focusTarget && typeof focusTarget.index === 'number' && elements.queueList.children) {
+        const targetRow = elements.queueList.children[focusTarget.index];
+        if (targetRow) {
+            const elToFocus = focusTarget.selector === '.queue-item'
+                ? targetRow
+                : (typeof targetRow.querySelector === 'function' ? targetRow.querySelector(focusTarget.selector) : null) || targetRow;
+            if (elToFocus && typeof elToFocus.focus === 'function') {
+                elToFocus.focus();
+            }
+        }
+    }
 }
 
-function updateVolumeStyle() {
+const VOLUME_STORAGE_KEY = 'murex_volume';
+const MUTED_STORAGE_KEY = 'murex_muted';
+
+function saveVolumeState() {
+    if (typeof localStorage === 'undefined') return;
+    try {
+        localStorage.setItem(VOLUME_STORAGE_KEY, String(state.volume));
+        localStorage.setItem(MUTED_STORAGE_KEY, String(state.isMuted));
+    } catch (err) {
+        console.warn('Error saving volume state:', err);
+    }
+}
+
+function loadVolumeState() {
+    if (typeof localStorage !== 'undefined') {
+        try {
+            const savedVol = localStorage.getItem(VOLUME_STORAGE_KEY);
+            if (savedVol !== null) {
+                const parsed = Number(savedVol);
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+                    state.volume = parsed;
+                }
+            }
+            const savedMuted = localStorage.getItem(MUTED_STORAGE_KEY);
+            if (savedMuted === 'true' || savedMuted === 'false') {
+                state.isMuted = savedMuted === 'true';
+            }
+        } catch (err) {
+            console.warn('Error loading volume state:', err);
+        }
+    }
+
+    if (elements.audio) {
+        elements.audio.volume = state.volume;
+        elements.audio.muted = state.isMuted;
+    }
+    if (elements.volumeBar) {
+        elements.volumeBar.value = String(state.volume);
+        elements.volumeBar.setAttribute('aria-valuetext', `${Math.round(state.volume * 100)}% volume`);
+    }
+    updateVolumeStyle();
+    updateVolumeIcon();
+}
+
+export function updateVolumeStyle() {
     if (!elements.volumeBar) return;
     const val = Number(elements.volumeBar.value);
-    const percent = val * 100;
-    elements.volumeBar.style.background = `linear-gradient(to right, rgba(255, 255, 255, 0.9) ${percent}%, rgba(255, 255, 255, 0.2) ${percent}%)`;
+    const percent = Math.max(0, Math.min(100, (Number.isFinite(val) ? val : state.volume) * 100));
+    if (elements.volumeBar.style) {
+        if (typeof elements.volumeBar.style.setProperty === 'function') {
+            elements.volumeBar.style.setProperty('--volume', `${percent}%`);
+        }
+        elements.volumeBar.style.background = `linear-gradient(to right, rgba(255, 255, 255, 0.9) ${percent}%, rgba(255, 255, 255, 0.2) ${percent}%)`;
+    }
 }
 
-function setVolume(val) {
+export function setVolume(val) {
+    if (!Number.isFinite(val)) return;
     state.volume = Math.max(0, Math.min(1, val));
     if (elements.audio) elements.audio.volume = state.volume;
     if (elements.volumeBar) {
@@ -2072,18 +2365,23 @@ function setVolume(val) {
         if (elements.audio) elements.audio.muted = false;
     }
     updateVolumeIcon();
+    saveVolumeState();
     notifyStateChange('volume');
 }
 
-function toggleMute() {
+export function toggleMute() {
     state.isMuted = !state.isMuted;
     if (elements.audio) elements.audio.muted = state.isMuted;
     updateVolumeIcon();
+    saveVolumeState();
     notifyStateChange('volume');
 }
 
-function updateVolumeIcon() {
+export function updateVolumeIcon() {
     const isMutedState = state.isMuted || state.volume === 0;
+    if (elements.topVolumeContainer && elements.topVolumeContainer.classList) {
+        elements.topVolumeContainer.classList.toggle('is-muted', isMutedState);
+    }
     if (elements.muteButton) {
         elements.muteButton.setAttribute('aria-pressed', String(isMutedState));
         elements.muteButton.setAttribute('aria-label', isMutedState ? 'Unmute' : 'Mute');
@@ -3098,6 +3396,102 @@ function renderRecentHistory(events) {
     elements.recentHistoryList.appendChild(fragment);
 }
 
+let deviceAudioCtx = null;
+let deviceClickNoiseBuffer = null;
+
+export function resetDeviceAudioForTest() {
+    deviceAudioCtx = null;
+    deviceClickNoiseBuffer = null;
+}
+
+export function playDeviceClickSound() {
+    if (typeof window === 'undefined') return false;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return false;
+
+    try {
+        if (!deviceAudioCtx || deviceAudioCtx.state === 'closed') {
+            deviceAudioCtx = new AudioCtx();
+            deviceClickNoiseBuffer = null;
+        }
+        const ctx = deviceAudioCtx;
+        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+            ctx.resume().catch(() => {});
+        }
+
+        const now = ctx.currentTime || 0;
+
+        if (!deviceClickNoiseBuffer && typeof ctx.createBuffer === 'function' && ctx.sampleRate) {
+            const len = Math.max(1, Math.floor(ctx.sampleRate * 0.014));
+            const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+            const data = buf.getChannelData(0);
+            for (let i = 0; i < len; i++) {
+                data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.28));
+            }
+            deviceClickNoiseBuffer = buf;
+        }
+
+        if (deviceClickNoiseBuffer && typeof ctx.createBufferSource === 'function') {
+            const noise = ctx.createBufferSource();
+            noise.buffer = deviceClickNoiseBuffer;
+
+            const filter = typeof ctx.createBiquadFilter === 'function' ? ctx.createBiquadFilter() : null;
+            const noiseGain = ctx.createGain();
+            noiseGain.gain.setValueAtTime(0.14, now);
+            noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.014);
+
+            if (filter) {
+                filter.type = 'bandpass';
+                filter.frequency.setValueAtTime(2200, now);
+                filter.Q.setValueAtTime(1.8, now);
+                noise.connect(filter);
+                filter.connect(noiseGain);
+            } else {
+                noise.connect(noiseGain);
+            }
+            noiseGain.connect(ctx.destination);
+            noise.start(now);
+            noise.stop(now + 0.015);
+        }
+
+        if (typeof ctx.createOscillator === 'function') {
+            const osc = ctx.createOscillator();
+            const oscGain = ctx.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(260, now);
+            osc.frequency.exponentialRampToValueAtTime(85, now + 0.014);
+
+            oscGain.gain.setValueAtTime(0.08, now);
+            oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.015);
+
+            osc.connect(oscGain);
+            oscGain.connect(ctx.destination);
+            osc.start(now);
+            osc.stop(now + 0.016);
+        }
+
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function bindDeviceClickSounds(targetElements = elements) {
+    const tactileButtons = [
+        targetElements.playButton,
+        targetElements.nextButton,
+        targetElements.prevButton,
+        targetElements.repeatButton,
+        targetElements.queueButton,
+        targetElements.shuffleButton
+    ];
+    for (const btn of tactileButtons) {
+        if (btn && typeof btn.addEventListener === 'function') {
+            btn.addEventListener('click', playDeviceClickSound);
+        }
+    }
+}
+
 function bindEvents() {
     if (elements.hamburgerButton) {
         elements.hamburgerButton.addEventListener('click', (e) => {
@@ -3394,6 +3788,7 @@ function bindEvents() {
     if (elements.queueButton) {
         elements.queueButton.addEventListener('click', toggleQueue);
     }
+    bindDeviceClickSounds();
     if (elements.muteButton) {
         elements.muteButton.addEventListener('click', toggleMute);
     }
@@ -3401,6 +3796,15 @@ function bindEvents() {
         elements.volumeBar.addEventListener('input', (e) => {
             setVolume(Number(e.target.value));
         });
+    }
+    if (elements.topVolumeContainer) {
+        elements.topVolumeContainer.addEventListener('wheel', (e) => {
+            if (!e.deltaY) return;
+            e.preventDefault();
+            const step = e.deltaY < 0 ? 0.05 : -0.05;
+            const nextVolume = Math.round((state.volume + step) * 100) / 100;
+            setVolume(nextVolume);
+        }, { passive: false });
     }
 
     elements.audio.addEventListener('play', () => {
@@ -3534,6 +3938,9 @@ function bindEvents() {
                 window.Healers3DHost?.triggerButtonFeedback?.('playPause');
             }
             togglePlayPause();
+        } else if (e.code === 'KeyM' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+            e.preventDefault();
+            toggleMute();
         } else if (e.code === 'ArrowLeft') {
             if (elements.audio) {
                 elements.audio.currentTime = Math.max(0, (elements.audio.currentTime || 0) - 5);
@@ -3551,18 +3958,23 @@ function bindEvents() {
 function init() {
     clearLegacyShuffleStorage();
     updateRangeStyle(elements.progressBar);
-    updateVolumeStyle();
+    loadVolumeState();
     bindEvents();
     loadSongs();
 }
 
+const withDeviceClickSound = (fn) => (...args) => {
+    playDeviceClickSound();
+    return fn(...args);
+};
+
 export const playerActions = {
-    togglePlayPause,
-    playNext,
-    playPrev,
-    toggleShuffle,
-    cycleRepeatMode,
-    toggleQueue,
+    togglePlayPause: withDeviceClickSound(togglePlayPause),
+    playNext: withDeviceClickSound(playNext),
+    playPrev: withDeviceClickSound(playPrev),
+    toggleShuffle: withDeviceClickSound(toggleShuffle),
+    cycleRepeatMode: withDeviceClickSound(cycleRepeatMode),
+    toggleQueue: withDeviceClickSound(toggleQueue),
     setVolume,
     toggleMute,
     openSearchOverlay,

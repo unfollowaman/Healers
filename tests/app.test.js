@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
+import fs from 'node:fs';
+import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
 import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime } from '../js/device-3d.js';
 
 test('randomInt - produces integer within [0, maxExclusive)', (t) => {
@@ -1532,6 +1533,352 @@ test('renderPlaylistDetail and renderArtistDetail assign contextual entity ARIA 
     assert.strictEqual(elements.artistShuffleBtn.getAttribute('aria-label'), 'Shuffle songs by The Midnight');
   } finally {
     globalThis.document = originalDoc;
+  }
+});
+
+test('top-left volume slider markup is mounted outside legacy hidden wrapper', () => {
+  const html = fs.readFileSync('index.html', 'utf8');
+  const topVolIndex = html.indexOf('id="top-volume-container"');
+  const legacyIndex = html.indexOf('class="legacy-hidden-wrapper"');
+
+  assert.ok(topVolIndex !== -1, 'Expected #top-volume-container in index.html');
+  assert.ok(legacyIndex !== -1 && topVolIndex < legacyIndex, 'Expected #top-volume-container before .legacy-hidden-wrapper');
+  assert.strictEqual((html.match(/id="volume-bar"/g) || []).length, 1, 'Expected exactly one #volume-bar element');
+  assert.strictEqual((html.match(/id="mute-button"/g) || []).length, 1, 'Expected exactly one #mute-button element');
+});
+
+test('setVolume and toggleMute update audio, CSS variables, and ARIA state', () => {
+  const originalAudio = elements.audio;
+  const originalVolumeBar = elements.volumeBar;
+  const originalMuteButton = elements.muteButton;
+  const originalVolumeIcon = elements.volumeIcon;
+  const originalTopVolumeContainer = elements.topVolumeContainer;
+  const originalVolume = state.volume;
+  const originalMuted = state.isMuted;
+
+  const volumeBarAttrs = new Map();
+  const volumeBarProps = new Map();
+  const muteAttrs = new Map();
+  const containerClasses = new Set();
+
+  elements.audio = { volume: 1, muted: false };
+  elements.volumeBar = {
+    value: '1',
+    style: {
+      setProperty: (k, v) => volumeBarProps.set(k, v)
+    },
+    setAttribute: (k, v) => volumeBarAttrs.set(k, String(v))
+  };
+  elements.muteButton = {
+    setAttribute: (k, v) => muteAttrs.set(k, String(v))
+  };
+  elements.volumeIcon = { innerHTML: '' };
+  elements.topVolumeContainer = {
+    classList: {
+      toggle: (cls, force) => {
+        if (force) containerClasses.add(cls);
+        else containerClasses.delete(cls);
+      }
+    }
+  };
+
+  try {
+    state.isMuted = true;
+    setVolume(0.45);
+    assert.strictEqual(state.volume, 0.45);
+    assert.strictEqual(elements.audio.volume, 0.45);
+    assert.strictEqual(elements.volumeBar.value, '0.45');
+    assert.strictEqual(volumeBarProps.get('--volume'), '45%');
+    assert.strictEqual(volumeBarAttrs.get('aria-valuetext'), '45% volume');
+    assert.strictEqual(state.isMuted, false, 'Setting volume > 0 should unmute');
+    assert.strictEqual(elements.audio.muted, false);
+    assert.strictEqual(containerClasses.has('is-muted'), false);
+
+    setVolume(1.5);
+    assert.strictEqual(state.volume, 1, 'Volume should clamp to 1');
+    setVolume(-0.2);
+    assert.strictEqual(state.volume, 0, 'Volume should clamp to 0');
+    assert.strictEqual(containerClasses.has('is-muted'), true, '0 volume should show muted visual state');
+
+    setVolume(0.75);
+    toggleMute();
+    assert.strictEqual(state.isMuted, true);
+    assert.strictEqual(elements.audio.muted, true);
+    assert.strictEqual(muteAttrs.get('aria-pressed'), 'true');
+    assert.strictEqual(muteAttrs.get('aria-label'), 'Unmute');
+    assert.strictEqual(containerClasses.has('is-muted'), true);
+
+    toggleMute();
+    assert.strictEqual(state.isMuted, false);
+    assert.strictEqual(elements.audio.muted, false);
+    assert.strictEqual(muteAttrs.get('aria-pressed'), 'false');
+    assert.strictEqual(muteAttrs.get('aria-label'), 'Mute');
+    assert.strictEqual(containerClasses.has('is-muted'), false);
+  } finally {
+    elements.audio = originalAudio;
+    elements.volumeBar = originalVolumeBar;
+    elements.muteButton = originalMuteButton;
+    elements.volumeIcon = originalVolumeIcon;
+    elements.topVolumeContainer = originalTopVolumeContainer;
+    state.volume = originalVolume;
+    state.isMuted = originalMuted;
+  }
+});
+
+test('hamburger SVG lines are ordered top, middle, bottom for accurate open cross', () => {
+  const html = fs.readFileSync('index.html', 'utf8');
+  const topPos = html.indexOf('class="line-top"');
+  const midPos = html.indexOf('class="line-middle"');
+  const botPos = html.indexOf('class="line-bottom"');
+
+  assert.ok(topPos !== -1 && midPos !== -1 && botPos !== -1, 'All three hamburger lines must exist');
+  assert.ok(topPos < midPos && midPos < botPos, 'Hamburger lines must be in top -> middle -> bottom order');
+
+  const deviceCss = fs.readFileSync('css/device.css', 'utf8');
+  assert.ok(!deviceCss.includes('#hamburger-button.is-open line:nth-child'), 'Should target .line-top/.line-middle/.line-bottom without fragile nth-child overrides');
+});
+
+test('moveQueueSong reorders state.songs and keeps state.currentIndex synchronized', () => {
+  const originalSongs = state.songs;
+  const originalIndex = state.currentIndex;
+  const originalQueueOpen = state.isQueueOpen;
+
+  try {
+    state.isQueueOpen = false;
+    state.songs = [
+      { file_id: 'f1', title: 'Track A', performer: 'Artist 1', duration: 100 },
+      { file_id: 'f2', title: 'Track B', performer: 'Artist 2', duration: 200 },
+      { file_id: 'f3', title: 'Track C', performer: 'Artist 3', duration: 300 },
+      { file_id: 'f4', title: 'Track D', performer: 'Artist 4', duration: 400 }
+    ];
+    state.currentIndex = 1; // Track B
+
+    // Moving currently playing song (1 -> 3)
+    assert.strictEqual(moveQueueSong(1, 3), true);
+    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Track A', 'Track C', 'Track D', 'Track B']);
+    assert.strictEqual(state.currentIndex, 3);
+
+    // Moving a song before currentIndex to the same or later position (0 -> 3)
+    state.currentIndex = 1; // Track C
+    assert.strictEqual(moveQueueSong(0, 3), true);
+    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Track C', 'Track D', 'Track B', 'Track A']);
+    assert.strictEqual(state.currentIndex, 0);
+
+    // Moving a later song before currentIndex (3 -> 0)
+    state.currentIndex = 1; // Track D
+    assert.strictEqual(moveQueueSong(3, 0), true);
+    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Track A', 'Track C', 'Track D', 'Track B']);
+    assert.strictEqual(state.currentIndex, 2);
+
+    // Invalid / no-op moves
+    assert.strictEqual(moveQueueSong(0, 0), false);
+    assert.strictEqual(moveQueueSong(-1, 2), false);
+    assert.strictEqual(moveQueueSong(0, 10), false);
+  } finally {
+    state.songs = originalSongs;
+    state.currentIndex = originalIndex;
+    state.isQueueOpen = originalQueueOpen;
+  }
+});
+
+test('renderQueueList renders drag handle and contextual move up/down buttons', () => {
+  class MockQueueEl {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.className = '';
+      this.innerHTML = '';
+      this.textContent = '';
+      this.attrs = new Map();
+      this.listeners = {};
+      this.disabled = false;
+      this.tabIndex = -1;
+    }
+    appendChild(child) {
+      if (child.isFragment) {
+        this.children.push(...child.children);
+      } else {
+        this.children.push(child);
+      }
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k); }
+    addEventListener(evt, fn) { this.listeners[evt] = fn; }
+    querySelector(sel) {
+      if (sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        for (const c of this.children) {
+          if (c.className && c.className.split(' ').includes(cls)) return c;
+          const nested = c.querySelector ? c.querySelector(sel) : null;
+          if (nested) return nested;
+        }
+      }
+      return null;
+    }
+  }
+
+  class MockFragment {
+    constructor() {
+      this.isFragment = true;
+      this.children = [];
+    }
+    appendChild(child) {
+      this.children.push(child);
+    }
+  }
+
+  const originalDoc = globalThis.document;
+  const originalQueueList = elements.queueList;
+  const originalSongs = state.songs;
+  const originalIndex = state.currentIndex;
+  const originalQueueOpen = state.isQueueOpen;
+
+  globalThis.document = {
+    createElement: (tag) => new MockQueueEl(tag),
+    createDocumentFragment: () => new MockFragment()
+  };
+
+  try {
+    elements.queueList = new MockQueueEl('ul');
+    state.isQueueOpen = true;
+    state.songs = [
+      { file_id: 'q1', title: 'Alpha', performer: 'A', duration: 120 },
+      { file_id: 'q2', title: 'Beta', performer: 'B', duration: 180 },
+      { file_id: 'q3', title: 'Gamma', performer: 'C', duration: 240 }
+    ];
+    state.currentIndex = 0;
+
+    renderQueueList();
+
+    assert.strictEqual(elements.queueList.children.length, 3);
+    const firstRow = elements.queueList.children[0];
+    const secondRow = elements.queueList.children[1];
+    const lastRow = elements.queueList.children[2];
+
+    assert.ok(firstRow.querySelector('.queue-drag-handle'), 'Row must include drag handle');
+    assert.strictEqual(firstRow.querySelector('.queue-move-up-btn').disabled, true, 'First row move-up must be disabled');
+    assert.strictEqual(firstRow.querySelector('.queue-move-down-btn').disabled, false);
+    assert.strictEqual(secondRow.querySelector('.queue-move-up-btn').getAttribute('aria-label'), 'Move "Beta" up');
+    assert.strictEqual(secondRow.querySelector('.queue-move-down-btn').getAttribute('aria-label'), 'Move "Beta" down');
+    assert.strictEqual(lastRow.querySelector('.queue-move-down-btn').disabled, true, 'Last row move-down must be disabled');
+
+    // Click move-up on second row ("Beta") -> swaps to index 0, shifting active "Alpha" to index 1
+    secondRow.querySelector('.queue-move-up-btn').listeners.click({ stopPropagation: () => {} });
+    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Beta', 'Alpha', 'Gamma']);
+    assert.strictEqual(state.currentIndex, 1);
+  } finally {
+    globalThis.document = originalDoc;
+    elements.queueList = originalQueueList;
+    state.songs = originalSongs;
+    state.currentIndex = originalIndex;
+    state.isQueueOpen = originalQueueOpen;
+  }
+});
+
+test('bindDeviceClickSounds attaches click sound only to device playback buttons and excludes hamburger/search', () => {
+  const makeTrackedButton = () => {
+    const listeners = [];
+    return {
+      listeners,
+      addEventListener: (evt, fn) => {
+        if (evt === 'click') listeners.push(fn);
+      }
+    };
+  };
+
+  const mockEls = {
+    playButton: makeTrackedButton(),
+    nextButton: makeTrackedButton(),
+    prevButton: makeTrackedButton(),
+    repeatButton: makeTrackedButton(),
+    queueButton: makeTrackedButton(),
+    shuffleButton: makeTrackedButton(),
+    hamburgerButton: makeTrackedButton(),
+    searchButton: makeTrackedButton(),
+    muteButton: makeTrackedButton()
+  };
+
+  bindDeviceClickSounds(mockEls);
+
+  for (const key of ['playButton', 'nextButton', 'prevButton', 'repeatButton', 'queueButton', 'shuffleButton']) {
+    assert.strictEqual(mockEls[key].listeners.length, 1, `Expected click sound listener on ${key}`);
+    assert.strictEqual(mockEls[key].listeners[0], playDeviceClickSound);
+  }
+  for (const excluded of ['hamburgerButton', 'searchButton', 'muteButton']) {
+    assert.strictEqual(mockEls[excluded].listeners.length, 0, `Expected NO click sound listener on ${excluded}`);
+  }
+});
+
+test('playDeviceClickSound synthesizes short click via Web Audio API and reuses AudioContext', () => {
+  const originalWindow = globalThis.window;
+  let ctxCount = 0;
+  let resumeCalls = 0;
+  let oscStarts = 0;
+  let noiseStarts = 0;
+
+  class MockAudioContext {
+    constructor() {
+      ctxCount++;
+      this.state = 'suspended';
+      this.sampleRate = 48000;
+      this.currentTime = 1.5;
+      this.destination = {};
+    }
+    resume() {
+      resumeCalls++;
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    createBuffer(channels, length) {
+      const channel = new Float32Array(length);
+      return { getChannelData: () => channel };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        connect: () => {},
+        start: () => { noiseStarts++; },
+        stop: () => {}
+      };
+    }
+    createBiquadFilter() {
+      return {
+        type: '',
+        frequency: { setValueAtTime: () => {} },
+        Q: { setValueAtTime: () => {} },
+        connect: () => {}
+      };
+    }
+    createGain() {
+      return {
+        gain: { setValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} },
+        connect: () => {}
+      };
+    }
+    createOscillator() {
+      return {
+        type: '',
+        frequency: { setValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} },
+        connect: () => {},
+        start: () => { oscStarts++; },
+        stop: () => {}
+      };
+    }
+  }
+
+  try {
+    resetDeviceAudioForTest();
+    globalThis.window = { AudioContext: MockAudioContext };
+
+    assert.strictEqual(playDeviceClickSound(), true);
+    assert.strictEqual(playDeviceClickSound(), true);
+    assert.strictEqual(ctxCount, 1, 'Should reuse a single AudioContext across taps');
+    assert.strictEqual(resumeCalls, 1, 'Should resume suspended AudioContext');
+    assert.strictEqual(noiseStarts, 2, 'Should trigger noise transient on each tap');
+    assert.strictEqual(oscStarts, 2, 'Should trigger oscillator click on each tap');
+  } finally {
+    resetDeviceAudioForTest();
+    globalThis.window = originalWindow;
   }
 });
 

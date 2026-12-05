@@ -345,6 +345,156 @@ body.device-ui .device-primary .control-btn svg {
     fill: currentColor;
 }
 
+/* Top Left Minimal Volume Pill */
+body.device-ui .top-volume-container {
+    position: fixed;
+    top: 24px;
+    left: 20px;
+    z-index: 85;
+    height: 44px;
+    padding: 0 14px 0 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    box-sizing: border-box;
+    background-color: var(--dv-body);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' height='100'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='0.18'/%3E%3C/svg%3E");
+    background-blend-mode: overlay;
+    box-shadow: 0 10px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+body.device-ui .top-volume-container .volume-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 50%;
+    color: var(--dv-text);
+    flex-shrink: 0;
+    transition: color 140ms ease, background-color 140ms ease, transform 120ms ease;
+}
+
+body.device-ui .top-volume-container .volume-btn:active {
+    transform: scale(0.92);
+}
+
+body.device-ui .top-volume-container .volume-btn:focus-visible {
+    outline: 2px solid var(--dv-fill);
+    outline-offset: 2px;
+}
+
+body.device-ui .top-volume-container.is-muted .volume-btn {
+    color: var(--dv-text-muted);
+}
+
+body.device-ui #volume-bar {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: none;
+    width: 88px;
+    height: 24px;
+    margin: 0;
+    padding: 0;
+    background: transparent !important;
+    border: none;
+    outline: none;
+    cursor: pointer;
+    transition: opacity 140ms ease;
+}
+
+body.device-ui .top-volume-container.is-muted #volume-bar {
+    opacity: 0.45;
+}
+
+body.device-ui #volume-bar:focus-visible {
+    outline: 2px solid var(--dv-fill);
+    outline-offset: 3px;
+    border-radius: 999px;
+}
+
+body.device-ui #volume-bar::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    border: none;
+    background: linear-gradient(
+        to right,
+        var(--dv-fill) 0%,
+        var(--dv-fill) var(--volume, 100%),
+        rgba(255, 255, 255, 0.16) var(--volume, 100%),
+        rgba(255, 255, 255, 0.16) 100%
+    );
+}
+
+body.device-ui #volume-bar::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    border: none;
+    background: linear-gradient(
+        to right,
+        var(--dv-fill) 0%,
+        var(--dv-fill) var(--volume, 100%),
+        rgba(255, 255, 255, 0.16) var(--volume, 100%),
+        rgba(255, 255, 255, 0.16) 100%
+    );
+}
+
+body.device-ui #volume-bar::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #F4EEE2, #CFC6B4);
+    border: none;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65), inset 0 1px 1px rgba(255, 255, 255, 0.8);
+    margin-top: -4px;
+    transition: transform 120ms ease;
+}
+
+body.device-ui #volume-bar::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #F4EEE2, #CFC6B4);
+    border: none;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65), inset 0 1px 1px rgba(255, 255, 255, 0.8);
+    transition: transform 120ms ease;
+}
+
+body.device-ui #volume-bar:active::-webkit-slider-thumb {
+    transform: scale(1.12);
+}
+
+body.device-ui #volume-bar:active::-moz-range-thumb {
+    transform: scale(1.12);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    body.device-ui .top-volume-container .volume-btn:hover {
+        color: var(--dv-fill);
+        background-color: rgba(255, 255, 255, 0.08);
+    }
+
+    body.device-ui #volume-bar:hover::-webkit-slider-thumb {
+        transform: scale(1.12);
+    }
+
+    body.device-ui #volume-bar:hover::-moz-range-thumb {
+        transform: scale(1.12);
+    }
+}
+
+@media (max-width: 480px) {
+    body.device-ui .top-volume-container {
+        padding: 0 12px 0 7px;
+        gap: 6px;
+    }
+
+    body.device-ui #volume-bar {
+        width: 68px;
+    }
+}
+
 /* Top Right Round Buttons */
 body.device-ui .top-nav-container {
     position: fixed;
@@ -385,19 +535,18 @@ body.device-ui #hamburger-button line {
     transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
-body.device-ui #hamburger-button.is-open line:nth-child(1),
 body.device-ui #hamburger-button.is-open .line-top {
     transform: translateY(6px) rotate(45deg);
+    opacity: 1;
 }
 
-body.device-ui #hamburger-button.is-open line:nth-child(2),
 body.device-ui #hamburger-button.is-open .line-middle {
     opacity: 0;
 }
 
-body.device-ui #hamburger-button.is-open line:nth-child(3),
 body.device-ui #hamburger-button.is-open .line-bottom {
     transform: translateY(-6px) rotate(-45deg);
+    opacity: 1;
 }
 
 /* Old Dropdown & Legacy Hidden Elements */
@@ -1026,25 +1175,40 @@ body.device-ui .queue-list {
     display: flex !important;
     flex-direction: column !important;
     gap: 6px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+}
+
+body.device-ui .queue-list.is-reordering,
+body.device-ui .queue-list.is-reordering * {
+    user-select: none !important;
+    -webkit-user-select: none !important;
 }
 
 body.device-ui .queue-item {
+    position: relative !important;
     height: 52px !important;
     min-height: 52px !important;
-    padding: 8px 12px !important;
+    padding: 8px 10px !important;
     border-radius: 12px !important;
     background: rgba(255, 255, 255, 0.03) !important;
     border: 1px solid rgba(255, 255, 255, 0.05) !important;
     display: flex !important;
     align-items: center !important;
     justify-content: space-between !important;
-    gap: 12px !important;
+    gap: 8px !important;
     cursor: pointer !important;
     box-sizing: border-box !important;
+    transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease, transform 140ms ease !important;
 }
 
 body.device-ui .queue-item:hover {
     background: rgba(255, 255, 255, 0.06) !important;
+}
+
+body.device-ui .queue-item:focus-visible {
+    outline: 2px solid var(--dv-fill) !important;
+    outline-offset: 1px !important;
 }
 
 body.device-ui .queue-item.active {
@@ -1052,20 +1216,115 @@ body.device-ui .queue-item.active {
     border-color: rgba(255, 255, 255, 0.18) !important;
 }
 
+body.device-ui .queue-item.is-dragging {
+    opacity: 0.48 !important;
+    background: rgba(233, 224, 208, 0.1) !important;
+    border-color: rgba(233, 224, 208, 0.35) !important;
+}
+
+body.device-ui .queue-item.drag-over-above::before,
+body.device-ui .queue-item.drag-over-below::after {
+    content: '' !important;
+    position: absolute !important;
+    left: 10px !important;
+    right: 10px !important;
+    height: 2px !important;
+    border-radius: 999px !important;
+    background: var(--dv-fill) !important;
+    box-shadow: 0 0 8px rgba(233, 224, 208, 0.55) !important;
+    pointer-events: none !important;
+    z-index: 2 !important;
+}
+
+body.device-ui .queue-item.drag-over-above::before {
+    top: -4px !important;
+}
+
+body.device-ui .queue-item.drag-over-below::after {
+    bottom: -4px !important;
+}
+
+body.device-ui .queue-drag-handle {
+    width: 22px !important;
+    height: 32px !important;
+    flex-shrink: 0 !important;
+    display: inline-grid !important;
+    place-items: center !important;
+    color: var(--dv-text-muted) !important;
+    cursor: grab !important;
+    touch-action: none !important;
+    border-radius: 6px !important;
+    transition: color 140ms ease, background-color 140ms ease !important;
+}
+
+body.device-ui .queue-drag-handle:hover {
+    color: var(--dv-text) !important;
+    background: rgba(255, 255, 255, 0.06) !important;
+}
+
+body.device-ui .queue-item.is-dragging .queue-drag-handle {
+    cursor: grabbing !important;
+    color: var(--dv-fill) !important;
+}
+
 body.device-ui .queue-item-title {
-    font-size: 15px !important;
+    font-size: 14px !important;
     color: #F0EDE5 !important;
     white-space: nowrap !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
     max-width: none !important;
+    min-width: 0 !important;
     flex: 1 !important;
 }
 
 body.device-ui .queue-item-duration {
-    font-size: 13px !important;
+    font-size: 12px !important;
     color: #929292 !important;
     flex-shrink: 0 !important;
+    font-variant-numeric: tabular-nums !important;
+}
+
+body.device-ui .queue-item-actions {
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 2px !important;
+    flex-shrink: 0 !important;
+}
+
+body.device-ui .queue-move-btn {
+    width: 26px !important;
+    height: 26px !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 6px !important;
+    background: transparent !important;
+    color: var(--dv-text-muted) !important;
+    display: inline-grid !important;
+    place-items: center !important;
+    cursor: pointer !important;
+    transition: color 140ms ease, background-color 140ms ease, opacity 140ms ease !important;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    body.device-ui .queue-move-btn:hover:not(:disabled) {
+        color: var(--dv-text) !important;
+        background: rgba(255, 255, 255, 0.08) !important;
+    }
+}
+
+body.device-ui .queue-move-btn:active:not(:disabled) {
+    background: rgba(255, 255, 255, 0.14) !important;
+}
+
+body.device-ui .queue-move-btn:focus-visible {
+    outline: 2px solid var(--dv-fill) !important;
+    outline-offset: 1px !important;
+}
+
+body.device-ui .queue-move-btn:disabled {
+    opacity: 0.25 !important;
+    cursor: default !important;
 }
 
 /* Reduced Motion Override */
@@ -1075,6 +1334,13 @@ body.device-ui .queue-item-duration {
     body.device-ui #hamburger-button *,
     body.device-ui .search-header,
     body.device-ui .search-body,
+    body.device-ui .top-volume-container .volume-btn,
+    body.device-ui #volume-bar,
+    body.device-ui #volume-bar::-webkit-slider-thumb,
+    body.device-ui #volume-bar::-moz-range-thumb,
+    body.device-ui .queue-item,
+    body.device-ui .queue-drag-handle,
+    body.device-ui .queue-move-btn,
     body.device-ui .hud-pill,
     body.device-ui .device-toggle-btn::after {
         transition-duration: 0.01ms !important;
