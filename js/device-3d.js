@@ -1435,11 +1435,19 @@ export class Healers3DPlayer {
 
       this.cameraAnim = null;
       this.activePointerId = e.pointerId;
+      this._downCoords = { x: e.clientX, y: e.clientY };
       this._updatePointerNDC(e);
+
+      const markDeviceInteraction = () => {
+        if (this.container?.dataset) {
+          this.container.dataset.suppressOutsideCloseUntil = String(performance.now() + 300);
+        }
+      };
 
       // 1. Progress slider zone
       const sliderHit = this._raycastTargets([this.sliderHitMesh]);
       if (sliderHit) {
+        markDeviceInteraction();
         this.isDraggingSlider = true;
         this.controls.enabled = false;
         this.container.classList.add('is-slider-hover');
@@ -1454,6 +1462,7 @@ export class Healers3DPlayer {
         const btnId = btnHit.object.userData.buttonId;
         const btn = this.buttonMap.get(btnId);
         if (btn) {
+          markDeviceInteraction();
           this.activePressedButton = btn;
           btn.targetPress = 1;
           this.controls.enabled = false;
@@ -1463,6 +1472,10 @@ export class Healers3DPlayer {
       }
 
       // 3. Body / Screen / Background: allow OrbitControls rotation (screen is display-only)
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      if (this.deviceGroup && this.raycaster.intersectObject(this.deviceGroup, true).length > 0) {
+        markDeviceInteraction();
+      }
       this.container.classList.add('is-dragging');
     };
 
@@ -1499,11 +1512,19 @@ export class Healers3DPlayer {
     };
 
     this._onPointerUp = (e) => {
+      const markDeviceInteraction = () => {
+        if (this.container?.dataset) {
+          this.container.dataset.suppressOutsideCloseUntil = String(performance.now() + 300);
+        }
+      };
+
       if (this.isDraggingSlider && e.pointerId === this.activePointerId) {
+        markDeviceInteraction();
         this._updatePointerNDC(e);
         this._previewSeekFromRay(e);
         const commitSeconds = this.lastDragRatio * (this.state.duration || 0);
         this.isDraggingSlider = false;
+        this._downCoords = null;
         this.activePointerId = null;
         this.controls.enabled = true;
         this.container.classList.remove('is-slider-hover');
@@ -1513,12 +1534,14 @@ export class Healers3DPlayer {
       }
 
       if (this.activePressedButton && e.pointerId === this.activePointerId) {
+        markDeviceInteraction();
         const btn = this.activePressedButton;
         this._updatePointerNDC(e);
         const btnHit = this._raycastTargets(this.interactiveButtons);
         const fired = btnHit && btnHit.object.userData.buttonId === btn.id;
         btn.targetPress = 0;
         this.activePressedButton = null;
+        this._downCoords = null;
         this.activePointerId = null;
         this.controls.enabled = true;
         releasePointer(e.pointerId);
@@ -1527,6 +1550,10 @@ export class Healers3DPlayer {
       }
 
       if (e.pointerId === this.activePointerId) {
+        if (this._downCoords && Math.hypot(e.clientX - this._downCoords.x, e.clientY - this._downCoords.y) > 5) {
+          markDeviceInteraction();
+        }
+        this._downCoords = null;
         this.activePointerId = null;
       }
       this.container.classList.remove('is-dragging');
