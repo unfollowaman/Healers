@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
-import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest } from '../js/app.js';
+import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
+import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime } from '../js/device-3d.js';
 
 test('randomInt - produces integer within [0, maxExclusive)', (t) => {
   assert.strictEqual(randomInt(0), 0);
@@ -1878,5 +1879,156 @@ test('playDeviceClickSound synthesizes short click via Web Audio API and reuses 
   } finally {
     resetDeviceAudioForTest();
     globalThis.window = originalWindow;
+  }
+});
+
+test('3D integration bridge - getPlayerSnapshot, subscribePlayerState, and seeking commit behavior', () => {
+  const prevAudio = elements.audio;
+  const prevProgress = elements.progressBar;
+  const prevCurrent = elements.currentTime;
+  const prevTotal = elements.totalTime;
+  const prevShuffleBtn = elements.shuffleButton;
+  const prevRepeatBtn = elements.repeatButton;
+  const prevRepeatLbl = elements.repeatLabel;
+  const prevSongs = state.songs;
+  const prevIndex = state.currentIndex;
+  const prevShuffle = state.isShuffle;
+  const prevRepeat = state.repeatMode;
+  const prevSeeking = state.isSeeking;
+
+  try {
+    state.songs = [{ file_id: 'f_3d_1', file_unique_id: 'u_3d_1', title: 'Track One', performer: 'Healers Band', duration: 200 }];
+    state.currentIndex = 0;
+    state.isShuffle = false;
+    state.repeatMode = 'off';
+    state.isSeeking = false;
+
+    const mockAudio = { paused: false, ended: false, currentTime: 40, duration: 200, volume: 0.8, muted: false };
+    elements.audio = mockAudio;
+    elements.progressBar = { value: '20', style: { background: '' }, setAttribute: () => {} };
+    elements.currentTime = { textContent: '0:40' };
+    elements.totalTime = { textContent: '3:20' };
+    elements.shuffleButton = { classList: { toggle: () => {} }, setAttribute: () => {} };
+    elements.repeatButton = { classList: { toggle: () => {} }, setAttribute: () => {} };
+    elements.repeatLabel = { textContent: 'Off' };
+
+    const snap = getPlayerSnapshot();
+    assert.strictEqual(snap.track.title, 'Track One');
+    assert.strictEqual(snap.track.artist, 'Healers Band');
+    assert.strictEqual(snap.isPlaying, true);
+    assert.strictEqual(snap.currentTime, 40);
+    assert.strictEqual(snap.duration, 200);
+
+    const events = [];
+    const unsubscribe = subscribePlayerState((s, reason) => {
+      events.push({ reason, shuffle: s.shuffle, repeat: s.repeat, currentTime: s.currentTime });
+    });
+
+    playerActions.toggleShuffle();
+    playerActions.cycleRepeatMode();
+    assert.strictEqual(events.length, 2);
+    assert.strictEqual(events[0].shuffle, true);
+    assert.strictEqual(events[1].repeat, 'all');
+
+    // Preview seek must update visual state without mutating audio.currentTime
+    setSeekingPreview(true, 110);
+    assert.strictEqual(state.isSeeking, true);
+    assert.strictEqual(mockAudio.currentTime, 40);
+    assert.strictEqual(elements.currentTime.textContent, '1:50');
+
+    // Commit seek updates audio.currentTime and clears isSeeking
+    seekToSeconds(125);
+    assert.strictEqual(state.isSeeking, false);
+    assert.strictEqual(mockAudio.currentTime, 125);
+    assert.strictEqual(elements.currentTime.textContent, '2:05');
+
+    unsubscribe();
+  } finally {
+    elements.audio = prevAudio;
+    elements.progressBar = prevProgress;
+    elements.currentTime = prevCurrent;
+    elements.totalTime = prevTotal;
+    elements.shuffleButton = prevShuffleBtn;
+    elements.repeatButton = prevRepeatBtn;
+    elements.repeatLabel = prevRepeatLbl;
+    state.songs = prevSongs;
+    state.currentIndex = prevIndex;
+    state.isShuffle = prevShuffle;
+    state.repeatMode = prevRepeat;
+    state.isSeeking = prevSeeking;
+  }
+});
+
+test('Healers3DPlayer and createHealers3DHost - WebGL/loader failure triggers graceful 2D fallback and cleanup', async () => {
+  assert.strictEqual(format3DTime(75), '1:15');
+  assert.strictEqual(format3DTime(-5), '0:00');
+
+  const originalDoc = globalThis.document;
+  const originalWin = globalThis.window;
+
+  let fallbackErr = null;
+  const mockCanvas = { getContext: () => null };
+  const activeClasses = new Set(['is-3d-active']);
+  const dispatchedEvents = [];
+
+  globalThis.document = {
+    hidden: false,
+    createElement: (tag) => (tag === 'canvas' ? mockCanvas : {}),
+    getElementById: (id) => {
+      if (id === 'canvas-host') return { innerHTML: '', classList: { remove: () => {} } };
+      if (id === 'player-3d-stage') return { setAttribute: () => {} };
+      return null;
+    },
+    body: {
+      classList: {
+        add: (c) => activeClasses.add(c),
+        remove: (c) => activeClasses.delete(c),
+        contains: (c) => activeClasses.has(c)
+      }
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+
+  globalThis.window = {
+    location: { search: '' },
+    matchMedia: () => ({ matches: false }),
+    dispatchEvent: (ev) => dispatchedEvents.push(ev),
+    HealersPlayer: {
+      getState: () => getPlayerSnapshot(),
+      subscribe: () => () => {},
+      actions: playerActions
+    }
+  };
+
+  try {
+    // 1. Direct Healers3DPlayer fallback when WebGL context is null
+    const player = new Healers3DPlayer({
+      THREE: {
+        Raycaster: class {},
+        Vector2: class {},
+        Plane: class {},
+        Vector3: class {},
+        Spherical: class {}
+      },
+      OrbitControls: class {},
+      container: { innerHTML: '', classList: { remove: () => {} } },
+      onFallback: (err) => { fallbackErr = err; }
+    });
+    assert.strictEqual(player.disposed, true);
+    assert.ok(fallbackErr instanceof Error);
+
+    // 2. Host loader failure triggers 2D fallback (removes is-3d-active)
+    const host = await createHealers3DHost({
+      loadThree: async () => { throw new Error('Three.js CDN unreachable'); }
+    });
+    assert.strictEqual(host.is3DActive(), false);
+    assert.strictEqual(host.hasWebGLFailed(), true);
+    assert.strictEqual(activeClasses.has('is-3d-active'), false);
+    assert.ok(dispatchedEvents.some((e) => e.type === 'healers:3dmodechange'));
+    host.destroy();
+  } finally {
+    globalThis.document = originalDoc;
+    globalThis.window = originalWin;
   }
 });

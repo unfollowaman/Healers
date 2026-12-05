@@ -18,6 +18,14 @@
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="stylesheet" href="/css/style.css">
     <link rel="stylesheet" href="/css/device.css">
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.168.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.168.0/examples/jsm/"
+            }
+        }
+    </script>
 </head>
 
 <body class="device-ui">
@@ -699,6 +707,18 @@
 
     <!-- Centered Device Player Container -->
     <div class="player-container" id="player-container">
+        <div class="player-3d-stage" id="player-3d-stage" aria-hidden="true">
+            <div id="canvas-host" role="application" aria-label="Interactive 3D Healers Music Player. Drag casing to rotate and inspect backside branding. Click physical buttons to control playback."></div>
+            <div class="studio-hud" aria-label="3D view controls">
+                <span class="hud-pill hud-hint-text">Drag to rotate · Pinch or scroll to zoom · Double-click to reset</span>
+                <button id="btn-zoom-out" class="hud-pill hud-icon-pill" type="button" aria-label="Zoom out 3D view" title="Zoom out">&minus;</button>
+                <button id="btn-zoom-in" class="hud-pill hud-icon-pill" type="button" aria-label="Zoom in 3D view" title="Zoom in">+</button>
+                <button id="btn-inspect-back" class="hud-pill" type="button" aria-label="Flip device to inspect backside">Flip Backside</button>
+                <button id="btn-reset-view" class="hud-pill" type="button" aria-label="Reset 3D camera to front view">Reset View</button>
+            </div>
+            <div id="a11y-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+        </div>
+
         <div class="device-body player-pill" id="player-pill">
             <audio id="audio-player" preload="metadata"></audio>
 
@@ -846,6 +866,7 @@
     <script src="/js/device-crt.js" defer></script>
     <script src="/js/device-menu.js" defer></script>
     <script src="/js/device-media.js" defer></script>
+    <script type="module" src="/js/device-3d.js" defer></script>
 </body>
 
 </html>
