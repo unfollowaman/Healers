@@ -36,6 +36,91 @@
 
         if (settingsView && refreshBtn) {
             settingsView.appendChild(refreshBtn);
+
+            var modeRow = document.createElement('div');
+            modeRow.className = 'device-setting-row';
+            var modeInfo = document.createElement('div');
+            modeInfo.className = 'device-setting-info';
+            var modeTitle = document.createElement('strong');
+            modeTitle.textContent = '3D Hardware Player';
+            var modeSub = document.createElement('span');
+            modeSub.id = 'mode-3d-status';
+            modeSub.textContent = 'Checking 3D support...';
+            modeInfo.appendChild(modeTitle);
+            modeInfo.appendChild(modeSub);
+
+            var modeToggleBtn = document.createElement('button');
+            modeToggleBtn.id = 'toggle-3d-mode-btn';
+            modeToggleBtn.className = 'device-toggle-btn';
+            modeToggleBtn.type = 'button';
+            modeToggleBtn.setAttribute('role', 'switch');
+            modeToggleBtn.setAttribute('aria-label', 'Toggle 3D hardware player');
+            modeToggleBtn.setAttribute('aria-checked', 'false');
+
+            modeRow.appendChild(modeInfo);
+            modeRow.appendChild(modeToggleBtn);
+            settingsView.appendChild(modeRow);
+
+            var viewRow = document.createElement('div');
+            viewRow.className = 'device-setting-row';
+            viewRow.id = 'settings-3d-view-row';
+            viewRow.hidden = true;
+            var viewInfo = document.createElement('div');
+            viewInfo.className = 'device-setting-info';
+            var viewTitle = document.createElement('strong');
+            viewTitle.textContent = '3D Camera';
+            var viewSub = document.createElement('span');
+            viewSub.textContent = 'Inspect debossed backside or reset';
+            viewInfo.appendChild(viewTitle);
+            viewInfo.appendChild(viewSub);
+
+            var viewActions = document.createElement('div');
+            viewActions.className = 'device-setting-actions';
+            var flipBtn = document.createElement('button');
+            flipBtn.id = 'settings-flip-btn';
+            flipBtn.className = 'device-setting-pill-btn';
+            flipBtn.type = 'button';
+            flipBtn.textContent = 'Flip';
+            var resetBtn = document.createElement('button');
+            resetBtn.id = 'settings-reset-btn';
+            resetBtn.className = 'device-setting-pill-btn';
+            resetBtn.type = 'button';
+            resetBtn.textContent = 'Reset';
+            viewActions.appendChild(flipBtn);
+            viewActions.appendChild(resetBtn);
+
+            viewRow.appendChild(viewInfo);
+            viewRow.appendChild(viewActions);
+            settingsView.appendChild(viewRow);
+
+            function sync3DSettingsUI() {
+                var host = window.Healers3DHost;
+                var active = host ? host.is3DActive() : document.body.classList.contains('is-3d-active');
+                var failed = host ? host.hasWebGLFailed() : false;
+                modeToggleBtn.setAttribute('aria-checked', active ? 'true' : 'false');
+                modeToggleBtn.disabled = failed;
+                if (failed) {
+                    modeSub.textContent = 'WebGL unavailable — 2D mode active';
+                } else {
+                    modeSub.textContent = active ? 'Interactive 3D view active' : '2D compatibility mode active';
+                }
+                viewRow.hidden = !active;
+            }
+
+            modeToggleBtn.addEventListener('click', function () {
+                if (window.Healers3DHost) {
+                    window.Healers3DHost.toggleMode();
+                }
+            });
+            flipBtn.addEventListener('click', function () {
+                if (window.Healers3DHost) window.Healers3DHost.flipToBackside();
+            });
+            resetBtn.addEventListener('click', function () {
+                if (window.Healers3DHost) window.Healers3DHost.resetCamera();
+            });
+
+            window.addEventListener('healers:3dmodechange', sync3DSettingsUI);
+            sync3DSettingsUI();
         }
 
         if (statsOverlay) {
@@ -261,6 +346,10 @@
 
         function fitDevice() {
             if (!playerContainer || !deviceBody) return;
+            if (document.body.classList.contains('is-3d-active')) {
+                playerContainer.style.setProperty('--dv-zoom', '1');
+                return;
+            }
 
             playerContainer.style.setProperty('--dv-zoom', '1');
             var natural = deviceBody.offsetHeight;
@@ -271,6 +360,14 @@
 
             playerContainer.style.setProperty('--dv-zoom', rounded.toString());
         }
+
+        window.addEventListener('healers:3dmodechange', function (e) {
+            if (!e.detail || !e.detail.active) {
+                fitDevice();
+            } else if (playerContainer) {
+                playerContainer.style.setProperty('--dv-zoom', '1');
+            }
+        });
 
         function debouncedFitDevice() {
             if (fitRafId !== null) return;

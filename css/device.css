@@ -1074,8 +1074,263 @@ body.device-ui .queue-item-duration {
     body.device-ui .device-tab,
     body.device-ui #hamburger-button *,
     body.device-ui .search-header,
-    body.device-ui .search-body {
+    body.device-ui .search-body,
+    body.device-ui .hud-pill,
+    body.device-ui .device-toggle-btn::after {
         transition-duration: 0.01ms !important;
         animation: none !important;
     }
+}
+
+/* ============================================================================
+   3D Interactive Player Stage & Progressive Mode (.is-3d-active)
+   ============================================================================ */
+body.device-ui .player-3d-stage {
+    display: none;
+}
+
+body.device-ui.is-3d-active {
+    overflow: hidden;
+}
+
+body.device-ui.is-3d-active #player-container {
+    padding: 0 !important;
+}
+
+/* Keep 2D #player-pill mounted offscreen so #crt-screen (480x300) and MediaSession DOM remain intact */
+body.device-ui.is-3d-active #player-pill {
+    position: fixed !important;
+    left: -9999px !important;
+    top: 0 !important;
+    width: 532px !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    z-index: -1 !important;
+    zoom: 1 !important;
+}
+
+body.device-ui.is-3d-active .player-3d-stage {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+    background: radial-gradient(circle at 50% 48%, #ffffff 0%, #fafafa 68%, #f2f2f4 100%);
+    overflow: hidden;
+    user-select: none;
+}
+
+body.device-ui #canvas-host {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    cursor: grab;
+}
+
+body.device-ui #canvas-host.is-dragging {
+    cursor: grabbing;
+}
+
+body.device-ui #canvas-host.is-interactive-hover {
+    cursor: pointer;
+}
+
+body.device-ui #canvas-host.is-slider-hover {
+    cursor: ew-resize;
+}
+
+body.device-ui .studio-hud {
+    position: fixed;
+    bottom: clamp(14px, 2.6vh, 24px);
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    z-index: 20;
+    pointer-events: none;
+    max-width: calc(100vw - 24px);
+}
+
+body.device-ui .hud-pill {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(24, 24, 25, 0.07);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(23, 23, 23, 0.09);
+    color: #4b4b50;
+    font-size: 12px;
+    font-weight: 500;
+    font-family: inherit;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    transition: background 140ms ease, color 140ms ease, transform 120ms ease;
+}
+
+body.device-ui .hud-icon-pill {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    font-size: 16px;
+    line-height: 1;
+}
+
+body.device-ui button.hud-pill {
+    cursor: pointer;
+}
+
+body.device-ui button.hud-pill:hover {
+    background: rgba(24, 24, 25, 0.14);
+    color: #171717;
+}
+
+body.device-ui button.hud-pill:active {
+    transform: scale(0.96);
+}
+
+body.device-ui button.hud-pill:focus-visible {
+    outline: 2px solid #171717;
+    outline-offset: 2px;
+}
+
+body.device-ui .hud-hint-text {
+    pointer-events: none;
+}
+
+@media (max-width: 720px) {
+    body.device-ui .hud-hint-text {
+        display: none;
+    }
+}
+
+@media (min-width: 900px) {
+    body.device-ui.is-3d-active .device-panel {
+        position: fixed;
+        top: 86px;
+        right: 20px;
+        bottom: 20px;
+        width: clamp(340px, 34vw, 430px);
+        margin-left: 0;
+        z-index: 50;
+        zoom: 1 !important;
+        opacity: 0;
+        transform: translateX(18px);
+        pointer-events: none;
+        transition: opacity 220ms ease, transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    body.device-ui.is-3d-active .device-panel.is-open {
+        width: clamp(340px, 34vw, 430px);
+        opacity: 1;
+        transform: translateX(0);
+        pointer-events: auto;
+    }
+
+    body.device-ui.is-3d-active .device-panel-inner {
+        width: 100%;
+        height: 100%;
+    }
+}
+
+/* Settings Panel Controls (3D/2D Mode & View Actions) */
+body.device-ui .device-setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+body.device-ui .device-setting-row[hidden] {
+    display: none !important;
+}
+
+body.device-ui .device-setting-info strong {
+    display: block;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--dv-text);
+}
+
+body.device-ui .device-setting-info span {
+    display: block;
+    font-size: 12px;
+    color: var(--dv-text-muted);
+    margin-top: 2px;
+}
+
+body.device-ui .device-toggle-btn {
+    width: 44px;
+    height: 25px;
+    border-radius: 999px;
+    border: none;
+    background: rgba(255, 255, 255, 0.16);
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 150ms ease;
+}
+
+body.device-ui .device-toggle-btn::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 19px;
+    height: 19px;
+    border-radius: 999px;
+    background: var(--dv-text);
+    transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+body.device-ui .device-toggle-btn[aria-checked="true"] {
+    background: var(--dv-fill);
+}
+
+body.device-ui .device-toggle-btn[aria-checked="true"]::after {
+    background: #171717;
+    transform: translateX(19px);
+}
+
+body.device-ui .device-toggle-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+body.device-ui .device-setting-actions {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+body.device-ui .device-setting-pill-btn {
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--dv-raised);
+    color: var(--dv-text);
+    border-radius: 999px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 140ms ease, transform 110ms ease;
+}
+
+body.device-ui .device-setting-pill-btn:hover {
+    background: #2c2c2c;
+}
+
+body.device-ui .device-setting-pill-btn:active {
+    transform: scale(0.96);
 }

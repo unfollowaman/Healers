@@ -70,6 +70,7 @@ test('build check - PWA manifest icons exist and have non-zero size', () => {
 test('build check - all serverless and client ES modules import and resolve cleanly', async () => {
   const modules = [
     '../js/app.js',
+    '../js/device-3d.js',
     '../js/search.js',
     '../api/_lib/utils.js',
     '../api/_lib/catalogStore.js',
@@ -83,5 +84,13 @@ test('build check - all serverless and client ES modules import and resolve clea
   for (const mod of modules) {
     const loaded = await import(mod);
     assert.ok(loaded, `Module ${mod} must import successfully`);
+  }
+});
+
+test('build check - production branding uses Healers and excludes Auralis', () => {
+  const files = ['index.html', 'js/device-3d.js', 'js/app.js', 'js/device-menu.js', 'css/device.css'];
+  for (const relPath of files) {
+    const content = fs.readFileSync(relPath, 'utf8');
+    assert.strictEqual(/auralis/i.test(content), false, `${relPath} must not contain Auralis branding`);
   }
 });
