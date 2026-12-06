@@ -2032,3 +2032,328 @@ test('Healers3DPlayer and createHealers3DHost - WebGL/loader failure triggers gr
     globalThis.window = originalWin;
   }
 });
+
+test('Healers3DPlayer - mobile rotation responsiveness, frame-rate-independent damping, and GPU/texture optimizations', () => {
+  const originalDoc = globalThis.document;
+  const originalWin = globalThis.window;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCaf = globalThis.cancelAnimationFrame;
+
+  const domListeners = {};
+  const winListeners = {};
+  let rafQueue = [];
+  let recordedPixelRatio = null;
+  const createdMaterials = [];
+
+  const makeMock2DCtx = () => ({
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    lineCap: 'round',
+    lineJoin: 'round',
+    font: '',
+    textAlign: 'center',
+    textBaseline: 'middle',
+    fillRect: () => {},
+    clearRect: () => {},
+    fillText: () => {},
+    measureText: (ch) => ({ width: ch.length * 10 }),
+    getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: () => {},
+    createRadialGradient: () => ({ addColorStop: () => {} }),
+    beginPath: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    quadraticCurveTo: () => {},
+    bezierCurveTo: () => {},
+    arc: () => {},
+    closePath: () => {},
+    fill: () => {},
+    stroke: () => {}
+  });
+
+  const makeMockCanvas = (w = 390, h = 844) => ({
+    width: w,
+    height: h,
+    style: {},
+    getContext: (type) => (type === 'webgl2' || type === 'webgl' ? {} : makeMock2DCtx()),
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: w, height: h }),
+    addEventListener: (ev, fn, opts) => { domListeners[ev] = fn; },
+    removeEventListener: (ev) => { delete domListeners[ev]; },
+    setPointerCapture: () => {},
+    hasPointerCapture: () => false,
+    releasePointerCapture: () => {}
+  });
+
+  class MockVector2 {
+    constructor(x = 0, y = 0) { this.x = x; this.y = y; }
+    distanceTo(v) { return Math.hypot(this.x - v.x, this.y - v.y); }
+  }
+  class MockVector3 {
+    constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+    set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+    copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+    clone() { return new MockVector3(this.x, this.y, this.z); }
+    sub(v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; return this; }
+    add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
+    length() { return Math.hypot(this.x, this.y, this.z); }
+    setLength(l) {
+      const len = this.length() || 1;
+      this.x = (this.x / len) * l;
+      this.y = (this.y / len) * l;
+      this.z = (this.z / len) * l;
+      return this;
+    }
+    lerp(v, t) {
+      this.x += (v.x - this.x) * t;
+      this.y += (v.y - this.y) * t;
+      this.z += (v.z - this.z) * t;
+      return this;
+    }
+    setFromSpherical() { return this; }
+    applyQuaternion() { return this; }
+    applyMatrix4() { return this; }
+  }
+  class MockSpherical {
+    constructor() { this.radius = 1; this.phi = 1; this.theta = 0; }
+    setFromVector3() { return this; }
+    set(r, p, t) { this.radius = r; this.phi = p; this.theta = t; return this; }
+  }
+  class MockPlane {
+    setFromNormalAndCoplanarPoint() { return this; }
+  }
+  class MockBox3 {
+    setFromObject() { return this; }
+  }
+  class MockColor {
+    constructor(v = 0) { this.v = v; }
+    multiplyScalar() { return this; }
+    setHex(v) { this.v = v; return this; }
+  }
+  class MockGeometry {
+    constructor() {
+      const count = 4;
+      this.attributes = {
+        position: {
+          count,
+          getX: () => 0,
+          getY: () => 0,
+          setZ: () => {}
+        }
+      };
+    }
+    setAttribute() {}
+    setIndex() {}
+    computeVertexNormals() {}
+    rotateX() {}
+    rotateZ() {}
+    dispose() {}
+  }
+  class MockMaterial {
+    constructor(type, props = {}) {
+      this.materialType = type;
+      Object.assign(this, props);
+      this.color = this.color || new MockColor();
+      createdMaterials.push(this);
+    }
+    clone() { return new MockMaterial(this.materialType, { ...this, color: new MockColor() }); }
+    dispose() {}
+  }
+  class MockTexture {
+    constructor(src) {
+      this.image = src;
+      this.generateMipmaps = true;
+      this.minFilter = 'LinearMipmapLinearFilter';
+      this.magFilter = 'LinearFilter';
+      this.anisotropy = 1;
+      this.wrapS = null;
+      this.wrapT = null;
+      this.repeat = { set: () => {} };
+      this.needsUpdate = false;
+    }
+    dispose() {}
+  }
+  class MockObject {
+    constructor() {
+      this.children = [];
+      this.position = new MockVector3();
+      this.rotation = { x: 0, y: 0, z: 0, set: () => {} };
+      this.scale = new MockVector3(1, 1, 1);
+      this.quaternion = {};
+      this.matrixWorld = {};
+      this.userData = {};
+      this.visible = true;
+    }
+    add(...objs) { this.children.push(...objs); }
+    worldToLocal(v) { return v; }
+  }
+
+  let boxRayChecks = 0;
+  let recursiveRayChecks = 0;
+  const mockTHREE = {
+    TOUCH: { ROTATE: 0, DOLLY_ROTATE: 3 },
+    DoubleSide: 2,
+    RepeatWrapping: 1000,
+    SRGBColorSpace: 'srgb',
+    LinearFilter: 'LinearFilter',
+    ACESFilmicToneMapping: 4,
+    MathUtils: {
+      degToRad: (d) => (d * Math.PI) / 180,
+      lerp: (a, b, t) => a + (b - a) * t
+    },
+    Scene: class extends MockObject {},
+    Group: class extends MockObject {},
+    Mesh: class extends MockObject {
+      constructor(geo, mat) { super(); this.geometry = geo; this.material = mat; }
+    },
+    PerspectiveCamera: class extends MockObject {
+      constructor() { super(); this.aspect = 1; }
+      updateProjectionMatrix() {}
+    },
+    WebGLRenderer: class {
+      constructor() { this.domElement = makeMockCanvas(390, 844); }
+      setPixelRatio(r) { recordedPixelRatio = r; }
+      setSize() {}
+      render() {}
+      dispose() {}
+    },
+    PMREMGenerator: class {
+      fromScene() { return { texture: {}, dispose: () => {} }; }
+      dispose() {}
+    },
+    HemisphereLight: class extends MockObject {},
+    DirectionalLight: class extends MockObject {},
+    PlaneGeometry: MockGeometry,
+    ShapeGeometry: MockGeometry,
+    ExtrudeGeometry: MockGeometry,
+    CapsuleGeometry: MockGeometry,
+    LatheGeometry: MockGeometry,
+    BufferGeometry: MockGeometry,
+    Float32BufferAttribute: class {},
+    BufferAttribute: class {},
+    Shape: class { moveTo() {} lineTo() {} closePath() {} get holes() { return (this._h = this._h || []); } },
+    Path: class { moveTo() {} lineTo() {} closePath() {} },
+    MeshBasicMaterial: class extends MockMaterial { constructor(p) { super('basic', p); } },
+    MeshStandardMaterial: class extends MockMaterial { constructor(p) { super('standard', p); } },
+    MeshPhysicalMaterial: class extends MockMaterial { constructor(p) { super('physical', p); } },
+    CanvasTexture: MockTexture,
+    Color: MockColor,
+    Vector2: MockVector2,
+    Vector3: MockVector3,
+    Spherical: MockSpherical,
+    Plane: MockPlane,
+    Box3: MockBox3,
+    Raycaster: class {
+      constructor() {
+        this.ray = {
+          intersectsBox: () => { boxRayChecks++; return true; },
+          intersectPlane: () => false
+        };
+      }
+      setFromCamera() {}
+      intersectObjects() { return []; }
+      intersectObject() { recursiveRayChecks++; return []; }
+    }
+  };
+
+  class MockOrbitControls {
+    constructor(camera, dom) {
+      this.camera = camera;
+      this.domElement = dom;
+      this.target = new MockVector3();
+      this.enableDamping = false;
+      this.dampingFactor = 0.05;
+      this.rotateSpeed = 1;
+      this.zoomSpeed = 1;
+      this.minDistance = 1;
+      this.maxDistance = 20;
+    }
+    update() {}
+    dispose() {}
+  }
+
+  globalThis.document = {
+    hidden: false,
+    createElement: (tag) => (tag === 'canvas' ? makeMockCanvas(480, 300) : {}),
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+  globalThis.window = {
+    innerWidth: 390,
+    innerHeight: 844,
+    devicePixelRatio: 3,
+    matchMedia: (q) => ({
+      matches: q === '(pointer: coarse)',
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    }),
+    addEventListener: (ev, fn) => { winListeners[ev] = fn; },
+    removeEventListener: (ev) => { delete winListeners[ev]; }
+  };
+  globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+  globalThis.cancelAnimationFrame = () => {};
+
+  try {
+    const container = {
+      clientWidth: 390,
+      clientHeight: 844,
+      innerHTML: '',
+      dataset: {},
+      classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+      appendChild: () => {}
+    };
+    const crtCanvas = makeMockCanvas(480, 300);
+
+    const player = new Healers3DPlayer({
+      THREE: mockTHREE,
+      OrbitControls: MockOrbitControls,
+      container,
+      crtCanvas
+    });
+
+    assert.strictEqual(player.isMobile, true);
+    assert.strictEqual(recordedPixelRatio, 1.5, 'Mobile pixel ratio must be capped at 1.5');
+    assert.strictEqual(player.maxAnisotropy, 1, 'Mobile maxAnisotropy must be 1');
+    assert.strictEqual(player.screenTexture.generateMipmaps, false, 'CRT screenTexture must disable mipmap regeneration');
+    assert.strictEqual(player.screenTexture.minFilter, 'LinearFilter');
+
+    // Mobile body & screen materials avoid heavy MeshPhysicalMaterial sheen/clearcoat shaders
+    assert.strictEqual(player.rubberMat.materialType, 'standard');
+    assert.strictEqual(player.backRubberMat.materialType, 'standard');
+    assert.strictEqual(player.screenMesh.material.materialType, 'standard');
+
+    // Touch vs mouse rotateSpeed adaptation
+    assert.ok(player.controls.rotateSpeed >= 1.1, `Expected boosted portrait touch rotateSpeed, got ${player.controls.rotateSpeed}`);
+    domListeners.pointerdown({ button: 0, pointerType: 'touch', isPrimary: true, pointerId: 1, clientX: 195, clientY: 422 });
+    const touchSpeed = player.controls.rotateSpeed;
+    assert.ok(touchSpeed >= 1.3 && touchSpeed <= 1.5, `Expected portrait touch rotateSpeed in [1.3, 1.5], got ${touchSpeed}`);
+    assert.strictEqual(boxRayChecks, 1, 'pointerdown body check must use O(1) Box3 ray intersection');
+    assert.strictEqual(recursiveRayChecks, 0, 'pointerdown must not recursively raycast full deviceGroup');
+
+    domListeners.pointerdown({ button: 0, pointerType: 'mouse', isPrimary: true, pointerId: 2, clientX: 195, clientY: 422 });
+    assert.strictEqual(player.controls.rotateSpeed, 0.72, 'Mouse pointer must keep 0.72 precision rotateSpeed');
+
+    // Frame-rate-independent damping factor adapts cleanly to dt (60Hz vs 30Hz)
+    domListeners.pointerdown({ button: 0, pointerType: 'touch', isPrimary: true, pointerId: 3, clientX: 195, clientY: 422 });
+    player._lastLoopTime = performance.now() - 16.67;
+    const step60 = rafQueue.shift();
+    step60();
+    const damp60 = player.controls.dampingFactor;
+
+    player._lastLoopTime = performance.now() - 33.33;
+    const step30 = rafQueue.shift();
+    step30();
+    const damp30 = player.controls.dampingFactor;
+
+    assert.ok(damp60 > 0.14 && damp60 < 0.25, `Expected responsive 60Hz dampingFactor, got ${damp60}`);
+    assert.ok(damp30 > damp60, `30Hz dampingFactor (${damp30}) must compensate above 60Hz (${damp60}) for consistent real-time speed`);
+
+    player.destroy();
+  } finally {
+    globalThis.document = originalDoc;
+    globalThis.window = originalWin;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCaf;
+  }
+});

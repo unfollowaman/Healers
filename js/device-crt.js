@@ -30,13 +30,18 @@
         var incomingBrightness = new Float32Array(TOTAL_CELLS);
         var incomingColorIndex = new Float32Array(TOTAL_CELLS);
         var sparkleGrid = new Float32Array(TOTAL_CELLS);
+        var frameBrightness = new Float32Array(TOTAL_CELLS);
+        var frameColor = new Float32Array(TOTAL_CELLS);
 
         // Canvas sizing & pixel ratio
         var cell = 0;
         var dpr = 1;
 
         function updateCanvasSize() {
-            dpr = Math.min(window.devicePixelRatio || 1, 2);
+            var is3DActive = Boolean(document.body && document.body.classList && document.body.classList.contains('is-3d-active'));
+            var isCompact = (typeof window.innerWidth === 'number' && window.innerWidth < 900) ||
+                Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+            dpr = Math.min(window.devicePixelRatio || 1, (is3DActive && isCompact) ? 1 : 2);
             var rect = canvas.getBoundingClientRect();
             var cssW = rect.width || 600;
             var cssH = rect.height || 360;
@@ -45,6 +50,15 @@
             canvas.height = Math.round(cssH * dpr);
 
             cell = canvas.width / COLS;
+        }
+
+        if (window.addEventListener) {
+            window.addEventListener('healers:3dmodechange', function () {
+                updateCanvasSize();
+                if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                    renderStaticFrame();
+                }
+            });
         }
 
         if (window.ResizeObserver) {
@@ -240,17 +254,73 @@
 
             var rOff = cell * 0.36;
             var rGlow = cell * 0.5;
+            var twoPi = Math.PI * 2;
 
             var blendFactor = inTransition ? (transitionElapsed / TRANSITION_DURATION) : 0;
             if (blendFactor > 1) blendFactor = 1;
 
-            var col, row, idx, b, cIndex, alpha;
+            var col, row, idx, b, cIndex, alpha, cx, cy;
+
+            if (typeof ctx.moveTo === 'function') {
+                // Batch all unlit cells into a single Canvas2D path/fill pass
+                ctx.fillStyle = '#17131f';
+                ctx.beginPath();
+                for (row = 0; row < ROWS; row++) {
+                    cy = (row + 0.5) * cell;
+                    for (col = 0; col < COLS; col++) {
+                        idx = row * COLS + col;
+                        if (inTransition) {
+                            b = (1 - blendFactor) * activeBrightness[idx] + blendFactor * incomingBrightness[idx];
+                            cIndex = (1 - blendFactor) * activeColorIndex[idx] + blendFactor * incomingColorIndex[idx];
+                        } else {
+                            b = activeBrightness[idx];
+                            cIndex = activeColorIndex[idx];
+                        }
+                        b *= brightnessMultCurrent;
+                        frameBrightness[idx] = b;
+                        frameColor[idx] = cIndex;
+
+                        if (b <= 0.001) {
+                            cx = (col + 0.5) * cell;
+                            ctx.moveTo(cx + rOff, cy);
+                            ctx.arc(cx, cy, rOff, 0, twoPi);
+                        }
+                    }
+                }
+                ctx.fill();
+
+                for (row = 0; row < ROWS; row++) {
+                    cy = (row + 0.5) * cell;
+                    for (col = 0; col < COLS; col++) {
+                        idx = row * COLS + col;
+                        b = frameBrightness[idx];
+                        if (b <= 0.001) continue;
+
+                        cx = (col + 0.5) * cell;
+                        getPaletteRGB(frameColor[idx], rgbTemp);
+                        alpha = 0.15 + 0.85 * b;
+
+                        ctx.fillStyle = 'rgba(' + rgbTemp[0] + ',' + rgbTemp[1] + ',' + rgbTemp[2] + ',' + alpha.toFixed(3) + ')';
+                        ctx.beginPath();
+                        ctx.arc(cx, cy, rOff, 0, twoPi);
+                        ctx.fill();
+
+                        if (b > 0.7) {
+                            ctx.fillStyle = 'rgba(' + rgbTemp[0] + ',' + rgbTemp[1] + ',' + rgbTemp[2] + ',0.18)';
+                            ctx.beginPath();
+                            ctx.arc(cx, cy, rGlow, 0, twoPi);
+                            ctx.fill();
+                        }
+                    }
+                }
+                return;
+            }
 
             for (row = 0; row < ROWS; row++) {
-                var cy = (row + 0.5) * cell;
+                cy = (row + 0.5) * cell;
                 for (col = 0; col < COLS; col++) {
                     idx = row * COLS + col;
-                    var cx = (col + 0.5) * cell;
+                    cx = (col + 0.5) * cell;
 
                     if (inTransition) {
                         b = (1 - blendFactor) * activeBrightness[idx] + blendFactor * incomingBrightness[idx];
@@ -265,7 +335,7 @@
                     if (b <= 0.001) {
                         ctx.fillStyle = '#17131f';
                         ctx.beginPath();
-                        ctx.arc(cx, cy, rOff, 0, Math.PI * 2);
+                        ctx.arc(cx, cy, rOff, 0, twoPi);
                         ctx.fill();
                     } else {
                         getPaletteRGB(cIndex, rgbTemp);
@@ -273,13 +343,13 @@
 
                         ctx.fillStyle = 'rgba(' + rgbTemp[0] + ',' + rgbTemp[1] + ',' + rgbTemp[2] + ',' + alpha.toFixed(3) + ')';
                         ctx.beginPath();
-                        ctx.arc(cx, cy, rOff, 0, Math.PI * 2);
+                        ctx.arc(cx, cy, rOff, 0, twoPi);
                         ctx.fill();
 
                         if (b > 0.7) {
                             ctx.fillStyle = 'rgba(' + rgbTemp[0] + ',' + rgbTemp[1] + ',' + rgbTemp[2] + ',0.18)';
                             ctx.beginPath();
-                            ctx.arc(cx, cy, rGlow, 0, Math.PI * 2);
+                            ctx.arc(cx, cy, rGlow, 0, twoPi);
                             ctx.fill();
                         }
                     }
