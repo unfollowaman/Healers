@@ -106,6 +106,16 @@ export class Healers3DPlayer {
       reducedMotion: this.motionMql ? this.motionMql.matches : false
     };
 
+    this.isMobile = typeof navigator !== 'undefined' && (
+      /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
+      (navigator.maxTouchPoints > 1 && Math.min(window.innerWidth || 1024, window.innerHeight || 1024) < 1024) ||
+      Boolean(typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)')?.matches)
+    );
+    this.maxAnisotropy = this.isMobile ? 1 : 4;
+    this._lastPointerType = this.isMobile ? 'touch' : 'mouse';
+    this._lastLoopTime = 0;
+    this._deviceBounds = null;
+
     this.disposables = {
       geometries: [],
       materials: [],
@@ -141,6 +151,7 @@ export class Healers3DPlayer {
     this._boundVisibility = () => {
       this.isPageVisible = !document.hidden;
       if (this.isPageVisible && !this.disposed && !this.rafId) {
+        this._lastLoopTime = 0;
         this._loop();
       }
     };
@@ -193,8 +204,7 @@ export class Healers3DPlayer {
       alpha: true,
       powerPreference: 'high-performance'
     });
-    const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.75 : 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2));
     this.renderer.setSize(w, h);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.06;
@@ -271,7 +281,7 @@ export class Healers3DPlayer {
 
   _createRubberGrainMaps() {
     const THREE = this.THREE;
-    const size = 512;
+    const size = this.isMobile ? 256 : 512;
     const heightData = new Float32Array(size * size);
 
     const seedHash = (x, y, s) => {
@@ -369,7 +379,7 @@ export class Healers3DPlayer {
       tex.wrapS = THREE.RepeatWrapping;
       tex.wrapT = THREE.RepeatWrapping;
       tex.repeat.set(3.2, 3.2);
-      tex.anisotropy = 4;
+      tex.anisotropy = this.maxAnisotropy;
       if (isSRGB) tex.colorSpace = THREE.SRGBColorSpace;
       return tex;
     };
@@ -385,8 +395,9 @@ export class Healers3DPlayer {
 
   _createDebossedBacksideMaps(grainData, grainSize) {
     const THREE = this.THREE;
-    const w = 768;
-    const h = 1152;
+    const w = this.isMobile ? 512 : 768;
+    const h = this.isMobile ? 768 : 1152;
+    const scale = w / 768;
 
     const maskCanvas = document.createElement('canvas');
     maskCanvas.width = w;
@@ -400,10 +411,10 @@ export class Healers3DPlayer {
     mCtx.fillStyle = '#000000';
     mCtx.textAlign = 'center';
     mCtx.textBaseline = 'middle';
-    mCtx.font = '700 62px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif';
+    mCtx.font = `700 ${Math.round(62 * scale)}px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif`;
 
     const word = 'HEALERS';
-    const tracking = 19;
+    const tracking = 19 * scale;
     const chars = word.split('');
     const widths = chars.map((ch) => mCtx.measureText(ch).width);
     const totalW = widths.reduce((a, b) => a + b, 0) + tracking * (chars.length - 1);
@@ -421,8 +432,8 @@ export class Healers3DPlayer {
     }
 
     // Two-stage blur creates a smooth molded bevel wall around the recessed letters
-    const wideBlur = boxBlurFloat32(baseMask, w, h, 4);
-    const midBlur = boxBlurFloat32(baseMask, w, h, 2);
+    const wideBlur = boxBlurFloat32(baseMask, w, h, Math.max(2, Math.round(4 * scale)));
+    const midBlur = boxBlurFloat32(baseMask, w, h, Math.max(1, Math.round(2 * scale)));
 
     const heightField = new Float32Array(w * h);
     const debossMask = new Float32Array(w * h);
@@ -502,12 +513,12 @@ export class Healers3DPlayer {
     rCtx.putImageData(rImg, 0, 0);
 
     const nTex = this._trackTex(new THREE.CanvasTexture(nCanvas));
-    nTex.anisotropy = 4;
+    nTex.anisotropy = this.maxAnisotropy;
     const aTex = this._trackTex(new THREE.CanvasTexture(aCanvas));
     aTex.colorSpace = THREE.SRGBColorSpace;
-    aTex.anisotropy = 4;
+    aTex.anisotropy = this.maxAnisotropy;
     const rTex = this._trackTex(new THREE.CanvasTexture(rCanvas));
-    rTex.anisotropy = 4;
+    rTex.anisotropy = this.maxAnisotropy;
 
     return { normalMap: nTex, map: aTex, roughnessMap: rTex };
   }
@@ -517,7 +528,19 @@ export class Healers3DPlayer {
     const grain = this._createRubberGrainMaps();
     const backMaps = this._createDebossedBacksideMaps(grain.rawGrainHeight, grain.grainSize);
 
-    this.rubberMat = this._trackMat(new THREE.MeshPhysicalMaterial({
+    const makeBodyMaterial = (props) => {
+      if (this.isMobile) {
+        return this._trackMat(new THREE.MeshStandardMaterial(props));
+      }
+      return this._trackMat(new THREE.MeshPhysicalMaterial({
+        ...props,
+        sheen: 0.28,
+        sheenRoughness: 0.76,
+        sheenColor: new THREE.Color(0x3a3a42)
+      }));
+    };
+
+    this.rubberMat = makeBodyMaterial({
       color: 0xffffff,
       map: grain.albedoMap,
       normalMap: grain.normalMap,
@@ -525,13 +548,10 @@ export class Healers3DPlayer {
       roughnessMap: grain.roughnessMap,
       roughness: 1.0,
       metalness: 0.02,
-      sheen: 0.28,
-      sheenRoughness: 0.76,
-      sheenColor: new THREE.Color(0x3a3a42),
       envMapIntensity: 0.85
-    }));
+    });
 
-    this.backRubberMat = this._trackMat(new THREE.MeshPhysicalMaterial({
+    this.backRubberMat = makeBodyMaterial({
       color: 0xffffff,
       map: backMaps.map,
       normalMap: backMaps.normalMap,
@@ -539,23 +559,29 @@ export class Healers3DPlayer {
       roughnessMap: backMaps.roughnessMap,
       roughness: 1.0,
       metalness: 0.02,
-      sheen: 0.28,
-      sheenRoughness: 0.76,
-      sheenColor: new THREE.Color(0x3a3a42),
       envMapIntensity: 0.88
-    }));
+    });
 
-    this.buttonRubberMat = this._trackMat(new THREE.MeshPhysicalMaterial({
-      color: 0x1c1c1e,
-      normalMap: grain.normalMap,
-      normalScale: new THREE.Vector2(0.24, 0.24),
-      roughness: 0.80,
-      metalness: 0.02,
-      sheen: 0.22,
-      sheenRoughness: 0.72,
-      sheenColor: new THREE.Color(0x45454e),
-      envMapIntensity: 0.85
-    }));
+    this.buttonRubberMat = this._trackMat(this.isMobile
+      ? new THREE.MeshStandardMaterial({
+          color: 0x1c1c1e,
+          normalMap: grain.normalMap,
+          normalScale: new THREE.Vector2(0.24, 0.24),
+          roughness: 0.80,
+          metalness: 0.02,
+          envMapIntensity: 0.85
+        })
+      : new THREE.MeshPhysicalMaterial({
+          color: 0x1c1c1e,
+          normalMap: grain.normalMap,
+          normalScale: new THREE.Vector2(0.24, 0.24),
+          roughness: 0.80,
+          metalness: 0.02,
+          sheen: 0.22,
+          sheenRoughness: 0.72,
+          sheenColor: new THREE.Color(0x45454e),
+          envMapIntensity: 0.85
+        }));
 
     this.recessMat = this._trackMat(new THREE.MeshStandardMaterial({
       color: 0x0c0c0e,
@@ -564,7 +590,7 @@ export class Healers3DPlayer {
       envMapIntensity: 0.55
     }));
 
-    this.sliderDockMat = this._trackMat(new THREE.MeshPhysicalMaterial({
+    this.sliderDockMat = this._trackMat(new THREE.MeshStandardMaterial({
       color: 0x161618,
       normalMap: grain.normalMap,
       normalScale: new THREE.Vector2(0.18, 0.18),
@@ -860,6 +886,9 @@ export class Healers3DPlayer {
     // 8. Primary physical controls (Previous | Play/Pause | Next)
     this._buildPrimaryPlaybackButtons(mainBtnSpec, halfD);
 
+    // Precompute O(1) bounding box for fast pointerdown containment checks
+    this._deviceBounds = new THREE.Box3().setFromObject(this.deviceGroup);
+
     // 9. Studio contact shadow
     this._buildStudioContactShadow();
   }
@@ -928,19 +957,32 @@ export class Healers3DPlayer {
     this._lastCrtHeight = sourceCanvas.height;
     this.screenTexture = this._trackTex(new THREE.CanvasTexture(sourceCanvas));
     this.screenTexture.colorSpace = THREE.SRGBColorSpace;
-    this.screenTexture.anisotropy = 4;
+    this.screenTexture.generateMipmaps = false;
+    this.screenTexture.minFilter = THREE.LinearFilter;
+    this.screenTexture.magFilter = THREE.LinearFilter;
+    this.screenTexture.anisotropy = 1;
 
-    const screenMat = this._trackMat(new THREE.MeshPhysicalMaterial({
-      map: this.screenTexture,
-      emissive: new THREE.Color(0xffffff),
-      emissiveMap: this.screenTexture,
-      emissiveIntensity: 0.82,
-      roughness: 0.22,
-      metalness: 0.02,
-      clearcoat: 0.65,
-      clearcoatRoughness: 0.18,
-      envMapIntensity: 0.45
-    }));
+    const screenMat = this._trackMat(this.isMobile
+      ? new THREE.MeshStandardMaterial({
+          map: this.screenTexture,
+          emissive: new THREE.Color(0xffffff),
+          emissiveMap: this.screenTexture,
+          emissiveIntensity: 0.82,
+          roughness: 0.20,
+          metalness: 0.04,
+          envMapIntensity: 0.65
+        })
+      : new THREE.MeshPhysicalMaterial({
+          map: this.screenTexture,
+          emissive: new THREE.Color(0xffffff),
+          emissiveMap: this.screenTexture,
+          emissiveIntensity: 0.82,
+          roughness: 0.22,
+          metalness: 0.02,
+          clearcoat: 0.65,
+          clearcoatRoughness: 0.18,
+          envMapIntensity: 0.45
+        }));
 
     // Display-only mesh (intentionally omitted from interactive raycast targets)
     this.screenMesh = new THREE.Mesh(screenGeo, screenMat);
@@ -1025,7 +1067,7 @@ export class Healers3DPlayer {
     this.timeCtx = this.timeCanvas.getContext('2d');
     this.timeTex = this._trackTex(new THREE.CanvasTexture(this.timeCanvas));
     this.timeTex.colorSpace = THREE.SRGBColorSpace;
-    this.timeTex.anisotropy = 4;
+    this.timeTex.anisotropy = this.maxAnisotropy;
 
     const timeGeo = this._trackGeo(new THREE.PlaneGeometry(trackW + 0.04, 0.19));
     const timeMat = this._trackMat(new THREE.MeshBasicMaterial({
@@ -1046,7 +1088,7 @@ export class Healers3DPlayer {
     this.metaCtx = this.metaCanvas.getContext('2d');
     this.metaTex = this._trackTex(new THREE.CanvasTexture(this.metaCanvas));
     this.metaTex.colorSpace = THREE.SRGBColorSpace;
-    this.metaTex.anisotropy = 4;
+    this.metaTex.anisotropy = this.maxAnisotropy;
 
     const metaGeo = this._trackGeo(new THREE.PlaneGeometry(2.58, 0.56));
     const metaMat = this._trackMat(new THREE.MeshStandardMaterial({
@@ -1091,7 +1133,7 @@ export class Healers3DPlayer {
     drawIcon(iconCtx, '#ebe7df', false);
     const iconTex = this._trackTex(new THREE.CanvasTexture(iconCanvas));
     iconTex.colorSpace = THREE.SRGBColorSpace;
-    iconTex.anisotropy = 4;
+    iconTex.anisotropy = this.maxAnisotropy;
 
     const iconMat = this._trackMat(new THREE.MeshStandardMaterial({
       map: iconTex,
@@ -1382,15 +1424,27 @@ export class Healers3DPlayer {
     this.scene.add(shadowMesh);
   }
 
+  _getTouchRotateSpeed() {
+    const w = this.container?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 390);
+    const h = this.container?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 844);
+    const aspect = w / Math.max(1, h);
+    // OrbitControls normalizes touch rotation by clientHeight; scale up on portrait/narrow viewports so thumb sweeps feel natural
+    return aspect < 1 ? Math.min(1.5, Math.max(1.1, 0.95 / Math.max(0.55, aspect))) : 1.1;
+  }
+
+  _getRotateSpeed(pointerType) {
+    return pointerType === 'touch' ? this._getTouchRotateSpeed() : 0.72;
+  }
+
   _initControlsAndEvents() {
     const THREE = this.THREE;
     this.controls = new this.OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.065;
+    this.controls.dampingFactor = this.isMobile ? 0.19 : 0.16;
     this.controls.enablePan = false;
     this.controls.enableZoom = true;
-    this.controls.rotateSpeed = 0.72;
-    this.controls.zoomSpeed = 0.85;
+    this.controls.rotateSpeed = this._getRotateSpeed(this._lastPointerType);
+    this.controls.zoomSpeed = this.isMobile ? 1.0 : 0.85;
     this.controls.minDistance = 4.6;
     this.controls.maxDistance = 12.2;
     this.controls.minPolarAngle = 0.16;
@@ -1415,6 +1469,13 @@ export class Healers3DPlayer {
 
     this._onPointerDown = (e) => {
       if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+
+      const pointerType = e.pointerType || (this.isMobile ? 'touch' : 'mouse');
+      this._lastPointerType = pointerType;
+      if (this.controls) {
+        this.controls.rotateSpeed = this._getRotateSpeed(pointerType);
+        this.controls.zoomSpeed = pointerType === 'touch' ? 1.0 : 0.85;
+      }
 
       // Multi-touch (e.g. pinch zoom): cancel any in-flight single-finger button/slider gesture
       if (e.isPrimary === false) {
@@ -1473,7 +1534,7 @@ export class Healers3DPlayer {
 
       // 3. Body / Screen / Background: allow OrbitControls rotation (screen is display-only)
       this.raycaster.setFromCamera(this.pointer, this.camera);
-      if (this.deviceGroup && this.raycaster.intersectObject(this.deviceGroup, true).length > 0) {
+      if (this._deviceBounds && this.raycaster.ray.intersectsBox(this._deviceBounds)) {
         markDeviceInteraction();
       }
       this.container.classList.add('is-dragging');
@@ -1721,6 +1782,10 @@ export class Healers3DPlayer {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
 
+    if (this.controls && this._lastPointerType === 'touch') {
+      this.controls.rotateSpeed = this._getTouchRotateSpeed();
+    }
+
     if (!this.cameraAnim) {
       const home = this._getResponsiveHomePos();
       if (Math.abs(this.camera.position.x) < 0.05 && this.camera.position.z > 0) {
@@ -1836,6 +1901,8 @@ export class Healers3DPlayer {
     this.rafId = requestAnimationFrame(() => this._loop());
 
     const now = performance.now();
+    const dt = this._lastLoopTime ? Math.min(0.05, Math.max(0.001, (now - this._lastLoopTime) / 1000)) : (1 / 60);
+    this._lastLoopTime = now;
 
     if (this.cameraAnim) {
       const t = Math.min(1, (now - this.cameraAnim.startTime) / this.cameraAnim.duration);
@@ -1855,9 +1922,14 @@ export class Healers3DPlayer {
       if (t >= 1) this.cameraAnim = null;
     }
 
+    if (this.controls.enableDamping) {
+      const dampingRate = (this._lastPointerType === 'touch' || this.isMobile) ? 13.0 : 10.5;
+      this.controls.dampingFactor = 1 - Math.exp(-dampingRate * dt);
+    }
+
     this.controls.update();
 
-    const lerpRate = this.state.reducedMotion ? 1.0 : 0.32;
+    const lerpRate = this.state.reducedMotion ? 1.0 : (1 - Math.exp(-22 * dt));
     this.buttonMap.forEach((btn) => {
       btn.currentPress += (btn.targetPress - btn.currentPress) * lerpRate;
       if (Math.abs(btn.targetPress - btn.currentPress) < 0.002) {
@@ -1878,7 +1950,10 @@ export class Healers3DPlayer {
         const oldTex = this.screenTexture;
         const newTex = new this.THREE.CanvasTexture(this.crtCanvas);
         newTex.colorSpace = this.THREE.SRGBColorSpace;
-        newTex.anisotropy = 4;
+        newTex.generateMipmaps = false;
+        newTex.minFilter = this.THREE.LinearFilter;
+        newTex.magFilter = this.THREE.LinearFilter;
+        newTex.anisotropy = 1;
         this.screenTexture = newTex;
         this._lastCrtWidth = this.crtCanvas.width;
         this._lastCrtHeight = this.crtCanvas.height;
@@ -1893,7 +1968,7 @@ export class Healers3DPlayer {
         else this._trackTex(newTex);
         oldTex?.dispose();
         this.lastScreenUpload = now;
-      } else if (this.initialScreenUploads < 3 || (!this.state.reducedMotion && now - this.lastScreenUpload >= 32)) {
+      } else if (this.initialScreenUploads < 3 || (!this.state.reducedMotion && now - this.lastScreenUpload >= ((this.isMobile && this.activePointerId !== null) ? 48 : 32))) {
         this.screenTexture.needsUpdate = true;
         this.lastScreenUpload = now;
         if (this.initialScreenUploads < 3) this.initialScreenUploads++;

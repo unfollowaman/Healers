@@ -201,3 +201,63 @@ test('build check - device-crt visualizer runs cleanly across idle, play transit
     console.warn = originalWarn;
   }
 });
+
+test('build check - device-crt batches off-dots when moveTo is available and caps DPR to 1 in compact 3D mode', () => {
+  const code = fs.readFileSync('js/device-crt.js', 'utf8');
+  const rafCallbacks = [];
+  let crtCanvasMock = null;
+  let fillCalls = 0;
+
+  const originalWindow = global.window;
+  const originalDocument = global.document;
+  const originalRaf = global.requestAnimationFrame;
+  const originalCaf = global.cancelAnimationFrame;
+
+  try {
+    global.window = {
+      innerWidth: 390,
+      devicePixelRatio: 3,
+      matchMedia: (q) => ({ matches: q === '(pointer: coarse)', addEventListener: () => {} }),
+      addEventListener: () => {}
+    };
+    global.document = {
+      readyState: 'complete',
+      body: { classList: { contains: (c) => c === 'is-3d-active' } },
+      querySelector: (sel) => {
+        if (sel === '#crt-screen') {
+          crtCanvasMock = {
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              fillRect: () => {},
+              beginPath: () => {},
+              moveTo: () => {},
+              arc: () => {},
+              fill: () => { fillCalls++; }
+            }),
+            getBoundingClientRect: () => ({ width: 480, height: 300 })
+          };
+          return crtCanvasMock;
+        }
+        return null;
+      },
+      addEventListener: () => {}
+    };
+    global.requestAnimationFrame = (cb) => { rafCallbacks.push(cb); return rafCallbacks.length; };
+    global.cancelAnimationFrame = () => {};
+
+    new Function(code)();
+    assert.strictEqual(crtCanvasMock.width, 480, 'Compact 3D mode must cap CRT canvas DPR to 1 (480px)');
+    assert.strictEqual(crtCanvasMock.height, 300, 'Compact 3D mode must cap CRT canvas DPR to 1 (300px)');
+
+    // Execute one idle frame and verify batched off-dot rendering uses far fewer than 1440 fill() calls
+    fillCalls = 0;
+    rafCallbacks.shift()(33.3);
+    assert.ok(fillCalls < 120, `Expected batched off-dot rendering (< 120 fill calls in idle), got ${fillCalls}`);
+  } finally {
+    global.window = originalWindow;
+    global.document = originalDocument;
+    global.requestAnimationFrame = originalRaf;
+    global.cancelAnimationFrame = originalCaf;
+  }
+});
