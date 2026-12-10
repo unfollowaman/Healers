@@ -1291,3 +1291,93 @@ test('HealersConsole zero-sized CRT deferral, material rebinding, camera control
     env.restore();
   }
 });
+
+test('HealersConsole dropOnMount animates realistic drop + bounce, updates shadows, settles idle, and honors reducedMotion', () => {
+  const env = setupMockEnv({ reducedMotion: false });
+  try {
+    const THREE = createMockThree();
+    const crtCanvas = { width: 0, height: 0 };
+    const console3D = new HealersConsole({
+      THREE,
+      container: env.container,
+      crtCanvas,
+      dropOnMount: true
+    });
+
+    // Starts off-screen above top edge with faint spread shadow and subtle entry tilt
+    assert.ok(console3D.consoleGroup.position.y > 6.0, `Expected off-screen start Y > 6, got ${console3D.consoleGroup.position.y}`);
+    assert.ok(Math.abs(console3D.consoleGroup.rotation.x) > 0.01);
+    assert.ok(Math.abs(console3D.consoleGroup.rotation.z) > 0.01);
+    assert.ok(console3D.floorShadowMat.opacity < 0.1);
+    assert.ok(console3D.floorShadowMesh.scale.x > 1.3);
+
+    // Frame 1 holds at start (t=0) while compiling shaders
+    env.stepFrame(16);
+    assert.ok(console3D.consoleGroup.position.y > 6.0);
+
+    // Step at ~60fps and track fall -> contact -> rebound -> rest settle
+    let t = 16;
+    let reachedImpactBand = false;
+    let sawBounceRebound = false;
+    let minY = Infinity;
+    for (let i = 0; i < 100; i++) {
+      t += 16.67;
+      env.stepFrame(t);
+      const y = console3D.consoleGroup.position.y;
+      minY = Math.min(minY, y);
+      if (y < 0.2) reachedImpactBand = true;
+      if (reachedImpactBand && y > 0.25 && i < 60) sawBounceRebound = true;
+    }
+
+    assert.strictEqual(reachedImpactBand, true, 'Console must reach virtual bottom');
+    assert.strictEqual(sawBounceRebound, true, 'Console must bounce slightly after touching bottom');
+    assert.strictEqual(console3D.consoleGroup.position.y, 0);
+    assert.strictEqual(console3D.consoleGroup.rotation.x, 0);
+    assert.strictEqual(console3D.consoleGroup.rotation.z, 0);
+    assert.strictEqual(console3D.floorShadowMesh.scale.x, 1);
+    assert.strictEqual(console3D.floorShadowMat.opacity, 1);
+    assert.ok(console3D.keyLight.shadow.map, 'Shadow map must be populated after settle');
+
+    // Idle frames after settle must skip redundant WebGL render passes
+    const rendersAfterSettle = THREE._tracker.renderCount;
+    env.stepFrame(t + 16.67);
+    env.stepFrame(t + 33.34);
+    assert.strictEqual(THREE._tracker.renderCount, rendersAfterSettle, 'Settled idle frames must not re-render');
+
+    console3D.dispose();
+
+    // Toggling reducedMotion mid-drop snaps immediately to rest
+    const midDrop = new HealersConsole({
+      THREE: createMockThree(),
+      container: env.container,
+      crtCanvas,
+      dropOnMount: true
+    });
+    assert.ok(midDrop.consoleGroup.position.y > 6.0);
+    midDrop.setState({ reducedMotion: true });
+    assert.strictEqual(midDrop.consoleGroup.position.y, 0);
+    assert.strictEqual(midDrop.consoleGroup.rotation.x, 0);
+    assert.strictEqual(midDrop.consoleGroup.rotation.z, 0);
+    assert.strictEqual(midDrop.floorShadowMat.opacity, 1);
+    midDrop.dispose();
+
+    // Initial reducedMotion: true skips drop entirely
+    const envReduced = setupMockEnv({ reducedMotion: true });
+    try {
+      const staticConsole = new HealersConsole({
+        THREE: createMockThree(),
+        container: envReduced.container,
+        crtCanvas,
+        dropOnMount: true
+      });
+      assert.strictEqual(staticConsole.consoleGroup.position.y, 0);
+      assert.strictEqual(staticConsole.consoleGroup.rotation.x, 0);
+      assert.strictEqual(staticConsole.consoleGroup.rotation.z, 0);
+      staticConsole.dispose();
+    } finally {
+      envReduced.restore();
+    }
+  } finally {
+    env.restore();
+  }
+});

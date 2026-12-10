@@ -3799,6 +3799,92 @@ test('Step 5 Integration — startup modes, persistence, real Settings/DeviceMen
     assert.strictEqual(modeBtns['retro'].disabled, true);
     assert.strictEqual(statusEl.textContent, 'WebGL unavailable — Basic 2D active');
     hWebGLFail.destroy();
+
+    // 6. Drop-on-mount lifecycle: runs on first load/refresh of Retro & Black, skips 2d & intra-session repeats, survives retry
+    const dropMountLog = [];
+    class SpyRetroConsole extends HealersConsole {
+      constructor(opts) {
+        dropMountLog.push(['retro', Boolean(opts?.dropOnMount)]);
+        super(opts);
+      }
+    }
+
+    // 6a. Fresh boot with transient retro load failure -> retry still gets dropOnMount: true
+    storageMap.set('healers_player_mode', 'retro');
+    let failOnceDrop = true;
+    const hDrop = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => (failOnceDrop ? Promise.reject(new Error('Transient CDN glitch')) : Promise.resolve({ HealersConsole: SpyRetroConsole }))
+    }));
+    assert.strictEqual(hDrop.getMode(), '2d');
+    assert.strictEqual(dropMountLog.length, 0);
+    failOnceDrop = false;
+
+    // First successful retro load drops
+    await settle(hDrop.setMode('retro'));
+    assert.deepStrictEqual(dropMountLog, [['retro', true]]);
+    assert.ok(hDrop.getInstance().consoleGroup.position.y > 6.0);
+
+    // Switch to 2d (Basic has no drop) -> back to Retro (already dropped this session -> dropOnMount: false)
+    await settle(hDrop.setMode('2d'));
+    await settle(hDrop.setMode('retro'));
+    assert.deepStrictEqual(dropMountLog, [['retro', true], ['retro', false]]);
+
+    // First switch to Black ('3d') in this session drops; repeat switch does not
+    await settle(hDrop.setMode('3d'));
+    const blackDropInstance = hDrop.getInstance();
+    assert.ok(blackDropInstance.deviceGroup.position.y > 5.0, 'First Black 3D mount must start off-screen for drop');
+    assert.ok(blackDropInstance.contactShadowMat.opacity < 0.1);
+    assert.ok(blackDropInstance.contactShadowMesh.scale.x > 1.3);
+
+    // Step Black 3D drop to completion and verify bounce + clean rest settle
+    let reachedBlackBottom = false;
+    let sawBlackBounce = false;
+    for (let i = 0; i < 90; i++) {
+      blackDropInstance._lastLoopTime = performance.now() - 16.67;
+      const frame = rafQueue.shift();
+      if (frame) frame.cb();
+      const by = blackDropInstance.deviceGroup.position.y;
+      if (by < 0.2) reachedBlackBottom = true;
+      if (reachedBlackBottom && by > 0.25 && i < 55) sawBlackBounce = true;
+    }
+    assert.strictEqual(reachedBlackBottom, true);
+    assert.strictEqual(sawBlackBounce, true, 'Black 3D player must bounce cleanly after touching bottom');
+    assert.strictEqual(blackDropInstance.deviceGroup.position.y, 0);
+    assert.strictEqual(blackDropInstance.deviceGroup.rotation.x, 0);
+    assert.strictEqual(blackDropInstance.deviceGroup.rotation.z, 0);
+    assert.strictEqual(blackDropInstance.contactShadowMesh.scale.x, 1);
+    assert.strictEqual(blackDropInstance.contactShadowMat.opacity, 1);
+
+    // Repeat switch to Black in same session does not re-drop
+    await settle(hDrop.setMode('2d'));
+    await settle(hDrop.setMode('3d'));
+    assert.strictEqual(hDrop.getInstance().deviceGroup.position.y, 0);
+
+    // Rollback after component_init_failed does not re-drop healthy mode
+    await settle(hDrop.setMode('retro'));
+    await settle(hDrop.setMode('3d'));
+    hDrop.destroy();
+
+    // 6b. Fresh host creation (simulating browser refresh on persisted '3d' and 'retro') drops again
+    storageMap.set('healers_player_mode', '3d');
+    const hRefreshBlack = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole: SpyRetroConsole })
+    }));
+    assert.strictEqual(hRefreshBlack.getMode(), '3d');
+    assert.ok(hRefreshBlack.getInstance().deviceGroup.position.y > 5.0, 'Browser refresh in Black mode must trigger drop');
+    hRefreshBlack.destroy();
+
+    storageMap.set('healers_player_mode', 'retro');
+    dropMountLog.length = 0;
+    const hRefreshRetro = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole: SpyRetroConsole })
+    }));
+    assert.strictEqual(hRefreshRetro.getMode(), 'retro');
+    assert.deepStrictEqual(dropMountLog, [['retro', true]]);
+    hRefreshRetro.destroy();
   } finally {
     resetDeviceAudioForTest();
     Object.assign(state, prevState);
