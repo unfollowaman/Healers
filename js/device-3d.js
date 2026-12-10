@@ -8,6 +8,8 @@
  * - Node-import safe: Three.js modules are dynamically loaded in browser init.
  * ========================================================================== */
 
+import { createDropBounceController, computeOffscreenDropHeight } from './drop-physics.js';
+
 function boxBlurFloat32(src, width, height, radius) {
   if (radius < 1) return src;
   const tmp = new Float32Array(width * height);
@@ -76,7 +78,8 @@ export class Healers3DPlayer {
     container,
     crtCanvas = null,
     callbacks = {},
-    onFallback = null
+    onFallback = null,
+    dropOnMount = false
   }) {
     if (!THREE || !OrbitControls) {
       throw new Error('Three.js and OrbitControls are required');
@@ -115,6 +118,10 @@ export class Healers3DPlayer {
     this._lastPointerType = this.isMobile ? 'touch' : 'mouse';
     this._lastLoopTime = 0;
     this._deviceBounds = null;
+    this._dropAnim = null;
+    this.contactShadowMesh = null;
+    this.contactShadowMat = null;
+    this.contactShadowBaseOpacity = 1;
 
     this.disposables = {
       geometries: [],
@@ -157,6 +164,9 @@ export class Healers3DPlayer {
     };
     this._boundMotionChange = (e) => {
       this.state.reducedMotion = Boolean(e.matches);
+      if (this.state.reducedMotion && this._dropAnim?.getState().active) {
+        this._applyDropPose(this._dropAnim.settle());
+      }
       if (this.screenTexture) {
         this.screenTexture.needsUpdate = true;
       }
@@ -170,6 +180,9 @@ export class Healers3DPlayer {
       this._initControlsAndEvents();
       this.resize();
       this.setState(this.state);
+      if (dropOnMount && !this.state.reducedMotion) {
+        this._initDropAnimation();
+      }
       this._loop();
     } catch (err) {
       console.warn('[Healers3DPlayer] WebGL initialization failed, activating 2D fallback:', err);
@@ -1416,12 +1429,60 @@ export class Healers3DPlayer {
     const shadowMat = this._trackMat(new THREE.MeshBasicMaterial({
       map: tex,
       transparent: true,
+      opacity: 1,
       depthWrite: false
     }));
     const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
     shadowMesh.rotation.x = -Math.PI / 2;
     shadowMesh.position.y = -2.62;
+    this.contactShadowMesh = shadowMesh;
+    this.contactShadowMat = shadowMat;
+    this.contactShadowBaseOpacity = 1;
     this.scene.add(shadowMesh);
+  }
+
+  _getDropHeight() {
+    const home = this._getResponsiveHomePos();
+    return computeOffscreenDropHeight({
+      cameraY: home.y,
+      cameraDist: home.z,
+      fovDeg: this.camera?.fov || 32,
+      bottomExtent: 2.37,
+      depthExtent: 0.4,
+      margin: 0.65
+    });
+  }
+
+  _applyDropPose(dropState) {
+    if (!dropState || !this.deviceGroup) return;
+    this.deviceGroup.position.y = dropState.y;
+    this.deviceGroup.rotation.x = dropState.rotX;
+    this.deviceGroup.rotation.z = dropState.rotZ;
+    this.deviceGroup.updateMatrixWorld?.(true);
+    if (this.contactShadowMesh) {
+      this.contactShadowMesh.scale.set(dropState.shadowScale, dropState.shadowScale, 1);
+    }
+    if (this.contactShadowMat) {
+      this.contactShadowMat.opacity = this.contactShadowBaseOpacity * dropState.shadowOpacityFactor;
+    }
+  }
+
+  _initDropAnimation() {
+    this._dropAnim = createDropBounceController({
+      dropHeight: this._getDropHeight(),
+      preDropRatio: 0.25,
+      primaryDuration: 0.42,
+      targetBounceHeight: 0.48,
+      minRestitution: 0.21,
+      maxRestitution: 0.27,
+      maxBounces: 2,
+      minApex: 0.015,
+      initialTiltX: -0.042,
+      initialTiltZ: 0.028,
+      halfWidth: 1.6,
+      halfDepth: 0.36
+    });
+    this._applyDropPose(this._dropAnim.getState());
   }
 
   _getTouchRotateSpeed() {
@@ -1792,6 +1853,10 @@ export class Healers3DPlayer {
         this.camera.position.z = home.z;
       }
     }
+
+    if (this._dropAnim?.isAtStart()) {
+      this._applyDropPose(this._dropAnim.recalibrateHeight(this._getDropHeight()));
+    }
   }
 
   setState(nextState) {
@@ -1799,6 +1864,10 @@ export class Healers3DPlayer {
     const nextTrack = nextState?.track ? { ...prev.track, ...nextState.track } : prev.track;
     this.state = { ...prev, ...nextState, track: nextTrack };
     if (this.disposed) return;
+
+    if (this.state.reducedMotion && this._dropAnim?.getState().active) {
+      this._applyDropPose(this._dropAnim.settle());
+    }
 
     const ratio = this.state.duration > 0 ? this.state.currentTime / this.state.duration : 0;
     if (!this.isDraggingSlider) {
@@ -1901,8 +1970,14 @@ export class Healers3DPlayer {
     this.rafId = requestAnimationFrame(() => this._loop());
 
     const now = performance.now();
-    const dt = this._lastLoopTime ? Math.min(0.05, Math.max(0.001, (now - this._lastLoopTime) / 1000)) : (1 / 60);
+    const isFirstFrame = !this._lastLoopTime;
+    const dt = isFirstFrame ? (1 / 60) : Math.min(0.05, Math.max(0.001, (now - this._lastLoopTime) / 1000));
     this._lastLoopTime = now;
+
+    if (this._dropAnim && this._dropAnim.getState().active) {
+      const dropDt = isFirstFrame ? 0 : Math.min(dt, 0.033);
+      this._applyDropPose(this._dropAnim.step(dropDt, this.state.reducedMotion));
+    }
 
     if (this.cameraAnim) {
       const t = Math.min(1, (now - this.cameraAnim.startTime) / this.cameraAnim.duration);
@@ -2013,6 +2088,9 @@ export class Healers3DPlayer {
     }
 
     this.controls?.dispose();
+    this._dropAnim = null;
+    this.contactShadowMesh = null;
+    this.contactShadowMat = null;
     this.disposables.geometries.forEach((g) => g.dispose());
     this.disposables.materials.forEach((m) => m.dispose());
     this.disposables.textures.forEach((t) => t.dispose());
@@ -2117,6 +2195,7 @@ export async function createHealers3DHost({
   let destroyed = false;
   let lastHudTitle = null;
   let lastHudArtist = null;
+  const droppedModes = new Set();
 
   const announce = (msg) => {
     if (liveRegion) liveRegion.textContent = msg;
@@ -2317,10 +2396,11 @@ export async function createHealers3DHost({
     }
   });
 
-  const createComponentInstance = (targetMode, deps, snapshot, onFallback) => {
+  const createComponentInstance = (targetMode, deps, snapshot, onFallback, options = {}) => {
     let instance = null;
     const isStale = () => destroyed || !instance || instance !== activeInstance || instance.disposed;
     const handleFallback = (err) => onFallback(err, instance);
+    const dropOnMount = Boolean(options?.dropOnMount);
 
     if (targetMode === 'retro') {
       const RetroCtor = deps.RetroConsoleCtor;
@@ -2329,6 +2409,7 @@ export async function createHealers3DHost({
         container: hostEl,
         crtCanvas,
         initialState: snapshot,
+        dropOnMount,
         callbacks: {
           onPrevious: () => { if (!isStale()) bridge.actions.playPrev(); },
           onPlayPause: () => { if (!isStale()) bridge.actions.togglePlayPause(); },
@@ -2365,6 +2446,7 @@ export async function createHealers3DHost({
         OrbitControls: deps.OrbitControls,
         container: hostEl,
         crtCanvas,
+        dropOnMount,
         callbacks: {
           onPlayPause: () => { if (!isStale()) bridge.actions.togglePlayPause(); },
           onPrevious: () => { if (!isStale()) bridge.actions.playPrev(); },
@@ -2382,7 +2464,7 @@ export async function createHealers3DHost({
     return instance;
   };
 
-  const tryBuildWithFallbackGuard = (targetMode, deps) => {
+  const tryBuildWithFallbackGuard = (targetMode, deps, options = {}) => {
     let failedSync = false;
     let syncErr = null;
     let built = null;
@@ -2401,7 +2483,7 @@ export async function createHealers3DHost({
     };
 
     try {
-      built = createComponentInstance(targetMode, deps, initSnapshot, onInstanceFallback);
+      built = createComponentInstance(targetMode, deps, initSnapshot, onInstanceFallback, options);
     } catch (ctorErr) {
       failedSync = true;
       syncErr = syncErr || (ctorErr instanceof Error ? ctorErr : new Error(String(ctorErr)));
@@ -2421,6 +2503,9 @@ export async function createHealers3DHost({
     is3DActive = true;
     webglFailed = false;
     initialized = true;
+    if (mode === 'retro' || mode === '3d') {
+      droppedModes.add(mode);
+    }
     failureInfo = failureCat
       ? { category: failureCat, message: String(reason?.message || reason || ''), retryable: true }
       : { category: null, message: null, retryable: true };
@@ -2530,7 +2615,8 @@ export async function createHealers3DHost({
       if (token !== switchToken || destroyed) return false;
 
       const deps = { THREE, OrbitControls, RetroConsoleCtor };
-      const attempt = tryBuildWithFallbackGuard(targetMode, deps);
+      const shouldDrop = !droppedModes.has(targetMode);
+      const attempt = tryBuildWithFallbackGuard(targetMode, deps, { dropOnMount: shouldDrop });
 
       if (token !== switchToken || destroyed) {
         if (attempt.instance && !attempt.instance.disposed) attempt.instance.destroy?.();
@@ -2549,7 +2635,7 @@ export async function createHealers3DHost({
           (previousHealthyMode === '3d' ? Boolean(deps.OrbitControls) : Boolean(deps.RetroConsoleCtor));
 
         if (canRollback) {
-          const rollback = tryBuildWithFallbackGuard(previousHealthyMode, deps);
+          const rollback = tryBuildWithFallbackGuard(previousHealthyMode, deps, { dropOnMount: false });
           if (token !== switchToken || destroyed) {
             if (rollback.instance && !rollback.instance.disposed) rollback.instance.destroy?.();
             return false;

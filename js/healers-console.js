@@ -10,6 +10,8 @@
  *   requestAnimationFrame, or THREE (injected via constructor).
  * ========================================================================== */
 
+import { createDropBounceController, computeOffscreenDropHeight } from './drop-physics.js';
+
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const wrapPi = (angle) => {
@@ -410,6 +412,28 @@ function createContactShadowTexture(THREE, type = 'circle', size = 256) {
   return tex;
 }
 
+function createFloorContactShadowTexture(THREE, size = 256) {
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, size, size);
+
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  const grad = ctx.createRadialGradient(cx, cy, size * 0.06, cx, cy, size * 0.48);
+  grad.addColorStop(0.0, 'rgba(36, 26, 20, 0.26)');
+  grad.addColorStop(0.45, 'rgba(42, 30, 24, 0.11)');
+  grad.addColorStop(1.0, 'rgba(42, 30, 24, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function createStudioEnvTexture(THREE) {
   const W = 512;
   const H = 256;
@@ -741,7 +765,8 @@ export class HealersConsole {
     crtCanvas = null,
     callbacks = {},
     onFallback = null,
-    initialState = {}
+    initialState = {},
+    dropOnMount = false
   } = {}) {
     if (!THREE) {
       throw tagFailureError(new Error('Three.js dependency is required'), 'dependency_load_failed');
@@ -837,6 +862,10 @@ export class HealersConsole {
     this._hasCustomZoom = false;
     this._firstResizeDone = false;
     this.resizeObserver = null;
+    this._dropAnim = null;
+    this.floorShadowMesh = null;
+    this.floorShadowMat = null;
+    this.floorShadowBaseOpacity = 1;
 
     this.interactiveMeshes = [];
     this.buttons = new Map();
@@ -899,6 +928,10 @@ export class HealersConsole {
     this._boundMotionChange = (e) => {
       if (this._disposed) return;
       this.state.reducedMotion = Boolean(e?.matches);
+      if (this.state.reducedMotion && this._dropAnim?.getState().active) {
+        this._applyDropPose(this._dropAnim.settle());
+        this._needsShadowUpdate = true;
+      }
       if (this.screenTexture) {
         this.screenTexture.needsUpdate = true;
       }
@@ -944,6 +977,9 @@ export class HealersConsole {
       this.setupInteraction();
       this._bindEnvironmentListeners();
       this.resize();
+      if (dropOnMount && !this.state.reducedMotion) {
+        this._initDropAnimation();
+      }
       this._startAnimationLoop();
     } catch (err) {
       const classified = tagFailureError(err, 'component_init_failed');
@@ -1150,6 +1186,7 @@ export class HealersConsole {
     const brandDeboss = createDebossedBrandTextures(THREE, 'Healers', aniso);
     const circleContactTex = this._trackTex(createContactShadowTexture(THREE, 'circle', 128));
     const pillContactTex = this._trackTex(createContactShadowTexture(THREE, 'pill', 128));
+    const floorContactTex = this._trackTex(createFloorContactShadowTexture(THREE, 256));
 
     this._trackTex(frontPolymer.normalMap);
     this._trackTex(frontPolymer.roughnessMap);
@@ -1195,6 +1232,14 @@ export class HealersConsole {
           polygonOffset: true,
           polygonOffsetFactor: -1,
           polygonOffsetUnits: -1
+        })
+      ),
+      floorContactShadow: this._trackMat(
+        new THREE.MeshBasicMaterial({
+          map: floorContactTex,
+          transparent: true,
+          opacity: 1,
+          depthWrite: false
         })
       ),
       porcelain: this._trackMat(
@@ -1805,6 +1850,69 @@ export class HealersConsole {
       screw.rotation.z = 0.5 + idx * 0.52;
       bodyGroup.add(screw);
     });
+
+    this._buildFloorContactShadow();
+  }
+
+  _buildFloorContactShadow() {
+    const THREE = this.THREE;
+    const shadowGeo = this._trackGeo(new THREE.PlaneGeometry(4.2, 2.2));
+    const shadowMat = this.materials.floorContactShadow;
+    const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
+    shadowMesh.name = 'ConsoleFloorShadow';
+    shadowMesh.rotation.x = -Math.PI / 2;
+    shadowMesh.position.y = -2.26;
+    this.floorShadowMesh = shadowMesh;
+    this.floorShadowMat = shadowMat;
+    this.floorShadowBaseOpacity = 1;
+    this.scene.add(shadowMesh);
+  }
+
+  _getDropHeight() {
+    const camDist = this.initialCamera?.radius || this.camCurrent?.radius || 10.2;
+    const camY = this.camera?.position?.y ?? 0;
+    const fovDeg = this.camera?.fov || 34;
+    return computeOffscreenDropHeight({
+      cameraY: camY,
+      cameraDist: camDist,
+      fovDeg,
+      bottomExtent: 2.08,
+      depthExtent: 1.72,
+      margin: 0.65
+    });
+  }
+
+  _applyDropPose(dropState) {
+    if (!dropState || !this.consoleGroup) return;
+    this.consoleGroup.position.y = dropState.y;
+    this.consoleGroup.rotation.x = dropState.rotX;
+    this.consoleGroup.rotation.z = dropState.rotZ;
+    this.consoleGroup.updateMatrixWorld?.(true);
+    if (this.floorShadowMesh) {
+      this.floorShadowMesh.scale.set(dropState.shadowScale, dropState.shadowScale, 1);
+    }
+    if (this.floorShadowMat) {
+      this.floorShadowMat.opacity = this.floorShadowBaseOpacity * dropState.shadowOpacityFactor;
+    }
+  }
+
+  _initDropAnimation() {
+    this._dropAnim = createDropBounceController({
+      dropHeight: this._getDropHeight(),
+      preDropRatio: 0.25,
+      primaryDuration: 0.43,
+      targetBounceHeight: 0.45,
+      minRestitution: 0.21,
+      maxRestitution: 0.27,
+      maxBounces: 2,
+      minApex: 0.015,
+      initialTiltX: -0.046,
+      initialTiltZ: 0.032,
+      halfWidth: 1.55,
+      halfDepth: 0.42
+    });
+    this._applyDropPose(this._dropAnim.getState());
+    this._needsRender = true;
   }
 
   _createPhillipsScrew(radius, height, includeContactAO = false) {
@@ -3900,6 +4008,9 @@ export class HealersConsole {
     this._firstResizeDone = true;
 
     this.renderer.setSize(w, h);
+    if (this._dropAnim?.isAtStart()) {
+      this._applyDropPose(this._dropAnim.recalibrateHeight(this._getDropHeight()));
+    }
     this._needsRender = true;
   }
 
@@ -3963,8 +4074,20 @@ export class HealersConsole {
       : null;
 
     const currentNow = typeof now === 'number' ? now : (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    const dt = this._lastTime ? clamp((currentNow - this._lastTime) / 1000, 0.001, 0.05) : (1 / 60);
+    const isFirstFrame = !this._lastTime;
+    const dt = isFirstFrame ? (1 / 60) : clamp((currentNow - this._lastTime) / 1000, 0.001, 0.05);
     this._lastTime = currentNow;
+
+    let dropDirty = false;
+    if (this._dropAnim && this._dropAnim.getState().active) {
+      const dropDt = isFirstFrame ? 0 : Math.min(dt, 0.033);
+      const dropState = this._dropAnim.step(dropDt, this.state.reducedMotion);
+      this._applyDropPose(dropState);
+      dropDirty = true;
+      if (dropState.y <= 3.6 || !dropState.active) {
+        this._needsShadowUpdate = true;
+      }
+    }
 
     let cameraDirty = false;
     if (this.state.reducedMotion) {
@@ -4085,7 +4208,7 @@ export class HealersConsole {
 
     const screenUploaded = this._updateScreenTexture(currentNow);
     const activeDrag = this.activeInteraction !== null;
-    if (this._needsRender || cameraDirty || buttonsDirty || knobDirty || dialDirty || screenUploaded || activeDrag) {
+    if (this._needsRender || cameraDirty || buttonsDirty || knobDirty || dialDirty || dropDirty || screenUploaded || activeDrag) {
       if (this._needsShadowUpdate && this.renderer?.shadowMap) {
         this.renderer.shadowMap.needsUpdate = true;
         this._needsShadowUpdate = false;
@@ -4132,6 +4255,9 @@ export class HealersConsole {
     }
     if (snapshot.reducedMotion !== undefined) {
       this.state.reducedMotion = Boolean(snapshot.reducedMotion);
+      if (this.state.reducedMotion && this._dropAnim?.getState().active) {
+        this._applyDropPose(this._dropAnim.settle());
+      }
     }
 
     this._syncVisualControls(false);
@@ -4340,6 +4466,9 @@ export class HealersConsole {
     this.interactiveMeshes = [];
     this.iconTextures = {};
     this.buttons.clear();
+    this._dropAnim = null;
+    this.floorShadowMesh = null;
+    this.floorShadowMat = null;
 
     if (this.scene) {
       this.scene.environment = null;

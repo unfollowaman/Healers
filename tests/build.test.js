@@ -70,6 +70,7 @@ test('build check - PWA manifest icons exist and have non-zero size', () => {
 test('build check - all serverless and client ES modules import and resolve cleanly', async () => {
   const modules = [
     '../js/app.js',
+    '../js/drop-physics.js',
     '../js/device-3d.js',
     '../js/healers-console.js',
     '../js/search.js',
