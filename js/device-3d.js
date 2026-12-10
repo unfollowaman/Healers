@@ -2057,7 +2057,7 @@ function readPreferredMode() {
     const stored = normalizePlayerMode(localStorage.getItem(MODE_STORAGE_KEY));
     if (stored) return stored;
   } catch (err) {}
-  return '3d';
+  return 'retro';
 }
 
 function savePreferredMode(mode) {
@@ -2106,7 +2106,7 @@ export async function createHealers3DHost({
   let unsubscribe = null;
   let currentMode = '2d';
   let desiredMode = readPreferredMode();
-  let last3DMode = desiredMode === 'retro' ? 'retro' : '3d';
+  let last3DMode = desiredMode === '3d' ? '3d' : 'retro';
   let is3DActive = false;
   let webglFailed = false;
   let failureInfo = { category: null, message: null, retryable: true };
@@ -2605,11 +2605,11 @@ export async function createHealers3DHost({
     setMode: (mode, persist = true) => setMode(mode, persist),
     getFailureInfo: () => ({ ...failureInfo }),
     getInstance: () => activeInstance,
-    enable3D: () => setMode(last3DMode || '3d', true),
+    enable3D: () => setMode(last3DMode || 'retro', true),
     disable3D: () => setMode('2d', true),
     toggleMode: () => ((is3DActive || (isTransitioning && desiredMode !== '2d'))
       ? setMode('2d', true)
-      : setMode(last3DMode || '3d', true)),
+      : setMode(last3DMode || 'retro', true)),
     resetCamera: () => activeInstance?.resetCamera?.(),
     flipToBackside: () => activeInstance?.flipToBackside?.(),
     triggerButtonFeedback: (id) => activeInstance?.triggerButtonFeedback?.(id),
