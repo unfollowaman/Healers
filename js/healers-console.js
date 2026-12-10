@@ -411,33 +411,33 @@ function createContactShadowTexture(THREE, type = 'circle', size = 256) {
 }
 
 function createStudioEnvTexture(THREE) {
-  const W = 1024;
-  const H = 512;
+  const W = 512;
+  const H = 256;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
   const bg = ctx.createLinearGradient(0, 0, 0, H);
-  bg.addColorStop(0.0, '#eae8e5');
-  bg.addColorStop(0.32, '#d5d4d8');
-  bg.addColorStop(0.52, '#9fa1a9');
-  bg.addColorStop(0.68, '#59585e');
-  bg.addColorStop(1.0, '#2e2c30');
+  bg.addColorStop(0.0, '#d2cfd6');
+  bg.addColorStop(0.32, '#b9b4c0');
+  bg.addColorStop(0.52, '#7c7a84');
+  bg.addColorStop(0.68, '#3f3c44');
+  bg.addColorStop(1.0, '#1e1b20');
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, W, H);
 
   const drawFlag = (x, y, w, h, alpha) => {
     const g = ctx.createRadialGradient(x, y, Math.min(w, h) * 0.1, x, y, Math.max(w, h) * 0.58);
-    g.addColorStop(0.0, `rgba(22, 22, 26, ${alpha})`);
-    g.addColorStop(0.7, `rgba(34, 34, 40, ${alpha * 0.55})`);
-    g.addColorStop(1.0, 'rgba(34, 34, 40, 0.0)');
+    g.addColorStop(0.0, `rgba(18, 17, 22, ${alpha})`);
+    g.addColorStop(0.7, `rgba(28, 27, 34, ${alpha * 0.55})`);
+    g.addColorStop(1.0, 'rgba(28, 27, 34, 0.0)');
     ctx.fillStyle = g;
     ctx.fillRect(x - w, y - h, w * 2, h * 2);
   };
-  drawFlag(W * 0.48, H * 0.48, 220, 150, 0.72);
-  drawFlag(W * 0.14, H * 0.56, 170, 140, 0.58);
-  drawFlag(W * 0.86, H * 0.54, 180, 150, 0.62);
+  drawFlag(W * 0.48, H * 0.48, 110, 75, 0.80);
+  drawFlag(W * 0.14, H * 0.56, 85, 70, 0.66);
+  drawFlag(W * 0.86, H * 0.54, 90, 75, 0.68);
 
   const drawSoftbox = (cx, cy, rx, ry, innerColor, midColor, outerAlpha = 0) => {
     ctx.save();
@@ -454,12 +454,12 @@ function createStudioEnvTexture(THREE) {
     ctx.restore();
   };
 
-  drawSoftbox(W * 0.34, H * 0.24, 210, 125, 'rgba(255, 252, 246, 1.0)', 'rgba(255, 250, 240, 0.78)');
-  drawSoftbox(W * 0.72, H * 0.28, 72, 148, 'rgba(255, 255, 255, 0.98)', 'rgba(242, 246, 255, 0.65)');
-  drawSoftbox(W * 0.50, H * 0.08, 340, 74, 'rgba(255, 254, 252, 0.92)', 'rgba(248, 247, 245, 0.52)');
-  drawSoftbox(W * 0.62, H * 0.44, 130, 88, 'rgba(245, 248, 255, 0.62)', 'rgba(232, 236, 246, 0.28)');
-  drawSoftbox(W * 0.06, H * 0.30, 145, 95, 'rgba(255, 249, 242, 0.72)', 'rgba(245, 239, 234, 0.32)');
-  drawSoftbox(W * 0.95, H * 0.30, 145, 95, 'rgba(255, 249, 242, 0.72)', 'rgba(245, 239, 234, 0.32)');
+  drawSoftbox(W * 0.34, H * 0.24, 105, 62, 'rgba(255, 252, 246, 1.0)', 'rgba(255, 250, 240, 0.78)');
+  drawSoftbox(W * 0.72, H * 0.28, 36, 74, 'rgba(255, 255, 255, 0.98)', 'rgba(242, 246, 255, 0.65)');
+  drawSoftbox(W * 0.50, H * 0.08, 170, 37, 'rgba(255, 254, 252, 0.92)', 'rgba(248, 247, 245, 0.52)');
+  drawSoftbox(W * 0.62, H * 0.44, 65, 44, 'rgba(245, 248, 255, 0.62)', 'rgba(232, 236, 246, 0.28)');
+  drawSoftbox(W * 0.06, H * 0.30, 72, 48, 'rgba(255, 249, 242, 0.72)', 'rgba(245, 239, 234, 0.32)');
+  drawSoftbox(W * 0.95, H * 0.30, 72, 48, 'rgba(255, 249, 242, 0.72)', 'rgba(245, 239, 234, 0.32)');
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.mapping = THREE.EquirectangularReflectionMapping;
@@ -483,10 +483,10 @@ function createKnobFaceTextures(THREE, size = 512, anisotropy = 4) {
   const cy = size / 2;
 
   const grad = cctx.createRadialGradient(cx * 0.86, cy * 0.82, size * 0.04, cx, cy, size * 0.5);
-  grad.addColorStop(0.0, '#ffd94a');
-  grad.addColorStop(0.58, '#ffc317');
-  grad.addColorStop(0.86, '#eba004');
-  grad.addColorStop(1.0, '#c27600');
+  grad.addColorStop(0.0, '#FFD200');
+  grad.addColorStop(0.45, '#FDCB12');
+  grad.addColorStop(0.82, '#FEB504');
+  grad.addColorStop(1.0, '#C47000');
   cctx.fillStyle = grad;
   cctx.fillRect(0, 0, size, size);
 
@@ -554,7 +554,7 @@ function createKnobFaceTextures(THREE, size = 512, anisotropy = 4) {
     ctx.restore();
   };
 
-  drawSpeakerIcon(cctx, '#23201e', '#23201e');
+  drawSpeakerIcon(cctx, '#443628', '#443628');
   drawSpeakerIcon(bctx, '#323232', '#323232');
 
   const map = new THREE.CanvasTexture(colorCanvas);
@@ -569,8 +569,8 @@ function createKnobFaceTextures(THREE, size = 512, anisotropy = 4) {
 }
 
 function createDebossedBrandTextures(THREE, text = 'Healers', anisotropy = 4) {
-  const W = 1024;
-  const H = 320;
+  const W = 512;
+  const H = 160;
 
   const maskCanvas = document.createElement('canvas');
   maskCanvas.width = W;
@@ -580,11 +580,11 @@ function createDebossedBrandTextures(THREE, text = 'Healers', anisotropy = 4) {
   mctx.fillRect(0, 0, W, H);
 
   mctx.fillStyle = '#ffffff';
-  mctx.font = '600 132px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  mctx.font = '600 66px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
   mctx.textBaseline = 'middle';
   mctx.textAlign = 'left';
 
-  const tracking = 7;
+  const tracking = 3.5;
   const chars = Array.from(text);
   const widths = chars.map((ch) => mctx.measureText(ch).width);
   const totalW = widths.reduce((sum, w) => sum + w, 0) + tracking * (chars.length - 1);
@@ -632,8 +632,8 @@ function createDebossedBrandTextures(THREE, text = 'Healers', anisotropy = 4) {
     return out;
   };
 
-  const bevel = blurSeparable(blurSeparable(src, 3), 2);
-  const softHalo = blurSeparable(bevel, 4);
+  const bevel = blurSeparable(blurSeparable(src, 2), 1);
+  const softHalo = blurSeparable(bevel, 2);
   const height = new Float32Array(W * H);
   for (let i = 0; i < W * H; i++) {
     height[i] = 1.0 - bevel[i];
@@ -657,18 +657,18 @@ function createDebossedBrandTextures(THREE, text = 'Healers', anisotropy = 4) {
   const rctx = roughCanvas.getContext('2d');
   const roughImg = rctx.createImageData(W, H);
 
-  const surfR = 125;
-  const surfG = 115;
-  const surfB = 110;
-  const cavR = 62;
-  const cavG = 56;
-  const cavB = 54;
+  const surfR = 107;
+  const surfG = 89;
+  const surfB = 86;
+  const cavR = 54;
+  const cavG = 42;
+  const cavB = 40;
   const normalStrength = 5.8;
 
   for (let y = 0; y < H; y++) {
     const ym = Math.max(0, y - 1);
     const yp = Math.min(H - 1, y + 1);
-    const yUpper = Math.max(0, y - 4);
+    const yUpper = Math.max(0, y - 2);
     for (let x = 0; x < W; x++) {
       const xm = Math.max(0, x - 1);
       const xp = Math.min(W - 1, x + 1);
@@ -830,6 +830,8 @@ export class HealersConsole {
     this._disposed = false;
     this._fallbackCalled = false;
     this._lastTime = 0;
+    this._needsRender = true;
+    this._needsShadowUpdate = true;
     this._lastPointerType = this.isMobile ? 'touch' : 'mouse';
     this._consoleBounds = null;
     this._hasCustomZoom = false;
@@ -890,6 +892,7 @@ export class HealersConsole {
       this.isPageVisible = !document.hidden;
       if (this.isPageVisible && !this._disposed && this._rafId === null) {
         this._lastTime = 0;
+        this._needsRender = true;
         this._startAnimationLoop();
       }
     };
@@ -899,6 +902,7 @@ export class HealersConsole {
       if (this.screenTexture) {
         this.screenTexture.needsUpdate = true;
       }
+      this._needsRender = true;
     };
     this._animateBound = (now) => this.animate(now);
 
@@ -999,10 +1003,12 @@ export class HealersConsole {
     if (this.renderer.shadowMap) {
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.shadowMap.needsUpdate = true;
     }
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.04;
+    this.renderer.toneMapping = THREE.NeutralToneMapping ?? THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 0.98;
 
     if (this.renderer.domElement) {
       if (this.renderer.domElement.style) {
@@ -1028,10 +1034,10 @@ export class HealersConsole {
     if (this._disposed) return;
 
     // Scale direct/hemisphere intensities by Math.PI to match r128 legacy lighting parity in r0.168.0
-    const hemiLight = new THREE.HemisphereLight(0xfdf9f4, 0x9b9592, 0.56 * Math.PI);
+    const hemiLight = new THREE.HemisphereLight(0xfdf9f6, 0x705d5a, 0.24 * Math.PI);
     this.scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff9f0, 2.55 * Math.PI);
+    const keyLight = new THREE.DirectionalLight(0xfff8f2, 0.86 * Math.PI);
     keyLight.position.set(-4.2, 5.8, 6.6);
     keyLight.castShadow = true;
     const initialShadowSize = this.isMobile ? 1024 : 2048;
@@ -1047,19 +1053,19 @@ export class HealersConsole {
     this.keyLight = keyLight;
     this.scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xeef3fb, 0.88 * Math.PI);
+    const fillLight = new THREE.DirectionalLight(0xe4e6f6, 0.24 * Math.PI);
     fillLight.position.set(5.4, 1.4, 4.8);
     this.scene.add(fillLight);
 
-    const rimLight = new THREE.DirectionalLight(0xfff8f0, 1.72 * Math.PI);
+    const rimLight = new THREE.DirectionalLight(0xfff6ee, 0.68 * Math.PI);
     rimLight.position.set(3.8, 4.8, -5.6);
     this.scene.add(rimLight);
 
-    const backInspectLight = new THREE.DirectionalLight(0xf4f0ea, 1.15 * Math.PI);
+    const backInspectLight = new THREE.DirectionalLight(0xf2eae6, 0.52 * Math.PI);
     backInspectLight.position.set(-3.6, 2.8, -6.2);
     this.scene.add(backInspectLight);
 
-    const bounceLight = new THREE.DirectionalLight(0xf3ebe2, 0.42 * Math.PI);
+    const bounceLight = new THREE.DirectionalLight(0xebd8ce, 0.16 * Math.PI);
     bounceLight.position.set(0.8, -5.2, 3.0);
     this.scene.add(bounceLight);
   }
@@ -1077,6 +1083,11 @@ export class HealersConsole {
     }
     this.keyLight.shadow.mapSize.set(safeSize, safeSize);
     this.keyLight.shadow.needsUpdate = true;
+    if (this.renderer?.shadowMap) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+    this._needsShadowUpdate = true;
+    this._needsRender = true;
   }
 
   _buildStudioEnvironment() {
@@ -1130,15 +1141,15 @@ export class HealersConsole {
     const THREE = this.THREE;
     const aniso = this.maxAnisotropy;
 
-    const frontPolymer = createPolymerMaps(THREE, 256, 1337, { repeat: 6, normalStrength: 0.42, roughVariance: 16, anisotropy: aniso });
-    const sidePolymer = createPolymerMaps(THREE, 256, 2903, { repeat: 7, normalStrength: 0.82, roughVariance: 26, anisotropy: aniso });
-    const enamelMaps = createEnamelMaps(THREE, 256, aniso);
-    const brushedMetal = createBrushedMetalMaps(THREE, 256, 2, 3, aniso);
-    const rubberMaps = createRubberMaps(THREE, 256, 8, aniso);
+    const frontPolymer = createPolymerMaps(THREE, 128, 1337, { repeat: 6, normalStrength: 0.42, roughVariance: 16, anisotropy: aniso });
+    const sidePolymer = createPolymerMaps(THREE, 128, 2903, { repeat: 7, normalStrength: 0.82, roughVariance: 26, anisotropy: aniso });
+    const enamelMaps = createEnamelMaps(THREE, 128, aniso);
+    const brushedMetal = createBrushedMetalMaps(THREE, 128, 2, 3, aniso);
+    const rubberMaps = createRubberMaps(THREE, 128, 8, aniso);
     const knobFace = createKnobFaceTextures(THREE, 512, aniso);
     const brandDeboss = createDebossedBrandTextures(THREE, 'Healers', aniso);
-    const circleContactTex = this._trackTex(createContactShadowTexture(THREE, 'circle', 256));
-    const pillContactTex = this._trackTex(createContactShadowTexture(THREE, 'pill', 256));
+    const circleContactTex = this._trackTex(createContactShadowTexture(THREE, 'circle', 128));
+    const pillContactTex = this._trackTex(createContactShadowTexture(THREE, 'pill', 128));
 
     this._trackTex(frontPolymer.normalMap);
     this._trackTex(frontPolymer.roughnessMap);
@@ -1188,13 +1199,13 @@ export class HealersConsole {
       ),
       porcelain: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xf2e2d4),
-          roughness: 0.37,
+          color: srgbColor(THREE, 0xF2D7CC),
+          roughness: 0.48,
           metalness: 0.0,
-          clearcoat: 0.18,
-          clearcoatRoughness: 0.36,
-          reflectivity: 0.55,
-          envMapIntensity: 0.78,
+          clearcoat: 0.08,
+          clearcoatRoughness: 0.45,
+          reflectivity: 0.36,
+          envMapIntensity: 0.28,
           normalMap: frontPolymer.normalMap,
           normalScale: new THREE.Vector2(0.08, 0.08),
           roughnessMap: frontPolymer.roughnessMap
@@ -1202,12 +1213,12 @@ export class HealersConsole {
       ),
       charcoalSide: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x7d736e),
+          color: srgbColor(THREE, 0x937D7A),
           roughness: 0.56,
           metalness: 0.02,
-          clearcoat: 0.06,
+          clearcoat: 0.05,
           clearcoatRoughness: 0.54,
-          envMapIntensity: 0.64,
+          envMapIntensity: 0.32,
           normalMap: sidePolymer.normalMap,
           normalScale: new THREE.Vector2(0.16, 0.16),
           roughnessMap: sidePolymer.roughnessMap
@@ -1215,12 +1226,12 @@ export class HealersConsole {
       ),
       charcoalRear: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x635b58),
+          color: srgbColor(THREE, 0x6B5956),
           roughness: 0.62,
           metalness: 0.03,
           clearcoat: 0.04,
           clearcoatRoughness: 0.60,
-          envMapIntensity: 0.58,
+          envMapIntensity: 0.30,
           normalMap: sidePolymer.normalMap,
           normalScale: new THREE.Vector2(0.20, 0.20),
           roughnessMap: sidePolymer.roughnessMap
@@ -1234,7 +1245,7 @@ export class HealersConsole {
           roughnessMap: brandDeboss.roughnessMap,
           roughness: 0.92,
           metalness: 0.04,
-          envMapIntensity: 0.72,
+          envMapIntensity: 0.55,
           transparent: true,
           depthWrite: false,
           polygonOffset: true,
@@ -1244,64 +1255,64 @@ export class HealersConsole {
       ),
       rearTrimSlate: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x8a919e),
+          color: srgbColor(THREE, 0x8E95A4),
           roughness: 0.46,
           metalness: 0.08,
           clearcoat: 0.10,
           clearcoatRoughness: 0.45,
-          envMapIntensity: 0.72,
+          envMapIntensity: 0.58,
           normalMap: sidePolymer.normalMap,
           normalScale: new THREE.Vector2(0.08, 0.08)
         })
       ),
       darkCavity: this._trackMat(
         new THREE.MeshStandardMaterial({
-          color: srgbColor(THREE, 0x161619),
-          roughness: 0.82,
-          metalness: 0.06,
-          envMapIntensity: 0.45
+          color: srgbColor(THREE, 0x181518),
+          roughness: 0.84,
+          metalness: 0.05,
+          envMapIntensity: 0.35
         })
       ),
       screenBezel: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x212227),
-          roughness: 0.30,
-          metalness: 0.08,
-          clearcoat: 0.36,
+          color: srgbColor(THREE, 0x1E222F),
+          roughness: 0.34,
+          metalness: 0.06,
+          clearcoat: 0.32,
           clearcoatRoughness: 0.28,
-          envMapIntensity: 0.88,
+          envMapIntensity: 0.62,
           normalMap: frontPolymer.normalMap,
           normalScale: new THREE.Vector2(0.04, 0.04)
         })
       ),
       darkAnodized: this._trackMat(
         new THREE.MeshStandardMaterial({
-          color: srgbColor(THREE, 0x2d3038),
-          roughness: 0.34,
-          metalness: 0.72,
-          envMapIntensity: 0.9
+          color: srgbColor(THREE, 0x262936),
+          roughness: 0.36,
+          metalness: 0.65,
+          envMapIntensity: 0.72
         })
       ),
       screenGlass: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x12151a),
-          roughness: 0.05,
+          color: srgbColor(THREE, 0x0C0D16),
+          roughness: 0.08,
           metalness: 0.02,
           transparent: true,
-          opacity: 0.24,
-          clearcoat: 1.0,
-          clearcoatRoughness: 0.04,
-          reflectivity: 0.92,
-          envMapIntensity: 1.05,
+          opacity: 0.05,
+          clearcoat: 0.80,
+          clearcoatRoughness: 0.06,
+          reflectivity: 0.72,
+          envMapIntensity: 0.28,
           depthWrite: false
         })
       ),
       brushedSilver: this._trackMat(
         new THREE.MeshStandardMaterial({
-          color: srgbColor(THREE, 0xdfe3e8),
-          roughness: 0.24,
-          metalness: 0.94,
-          envMapIntensity: 1.25,
+          color: srgbColor(THREE, 0xE8DBD5),
+          roughness: 0.26,
+          metalness: 0.90,
+          envMapIntensity: 1.05,
           normalMap: brushedMetal.normalMap,
           normalScale: new THREE.Vector2(0.22, 0.22),
           roughnessMap: brushedMetal.roughnessMap
@@ -1309,47 +1320,75 @@ export class HealersConsole {
       ),
       brushedSilverDark: this._trackMat(
         new THREE.MeshStandardMaterial({
-          color: srgbColor(THREE, 0x9ea3aa),
+          color: srgbColor(THREE, 0x6E5D5F),
           roughness: 0.36,
-          metalness: 0.90,
-          envMapIntensity: 1.05,
+          metalness: 0.85,
+          envMapIntensity: 0.95,
           normalMap: brushedMetal.normalMap,
           normalScale: new THREE.Vector2(0.26, 0.26)
         })
       ),
       polishedMetal: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xf0f3f7),
-          roughness: 0.13,
-          metalness: 0.97,
-          clearcoat: 0.25,
+          color: srgbColor(THREE, 0xF2EAE6),
+          roughness: 0.14,
+          metalness: 0.95,
+          clearcoat: 0.22,
           clearcoatRoughness: 0.12,
-          envMapIntensity: 1.38
+          envMapIntensity: 1.15
         })
       ),
       btnBlue: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x115CE8),
-          roughness: 0.15,
+          color: srgbColor(THREE, 0x185FEF),
+          roughness: 0.22,
           metalness: 0.01,
-          clearcoat: 1.0,
-          clearcoatRoughness: 0.08,
-          reflectivity: 0.85,
-          envMapIntensity: 1.05,
+          clearcoat: 0.76,
+          clearcoatRoughness: 0.12,
+          reflectivity: 0.70,
+          envMapIntensity: 0.42,
           normalMap: enamelMaps.normalMap,
           normalScale: new THREE.Vector2(0.05, 0.05),
           roughnessMap: enamelMaps.roughnessMap
         })
       ),
-      btnYellow: this._trackMat(
+      btnPlayYellow: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xFFC114),
-          roughness: 0.16,
+          color: srgbColor(THREE, 0xFECF5B),
+          roughness: 0.28,
           metalness: 0.01,
-          clearcoat: 0.96,
-          clearcoatRoughness: 0.09,
-          reflectivity: 0.82,
-          envMapIntensity: 0.95,
+          clearcoat: 0.48,
+          clearcoatRoughness: 0.18,
+          reflectivity: 0.56,
+          envMapIntensity: 0.34,
+          normalMap: enamelMaps.normalMap,
+          normalScale: new THREE.Vector2(0.05, 0.05),
+          roughnessMap: enamelMaps.roughnessMap
+        })
+      ),
+      btnRepeatYellow: this._trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: srgbColor(THREE, 0xF8B707),
+          roughness: 0.22,
+          metalness: 0.01,
+          clearcoat: 0.74,
+          clearcoatRoughness: 0.12,
+          reflectivity: 0.68,
+          envMapIntensity: 0.38,
+          normalMap: enamelMaps.normalMap,
+          normalScale: new THREE.Vector2(0.05, 0.05),
+          roughnessMap: enamelMaps.roughnessMap
+        })
+      ),
+      btnKnobYellow: this._trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: srgbColor(THREE, 0xF9B800),
+          roughness: 0.22,
+          metalness: 0.01,
+          clearcoat: 0.74,
+          clearcoatRoughness: 0.12,
+          reflectivity: 0.68,
+          envMapIntensity: 0.38,
           normalMap: enamelMaps.normalMap,
           normalScale: new THREE.Vector2(0.05, 0.05),
           roughnessMap: enamelMaps.roughnessMap
@@ -1357,13 +1396,41 @@ export class HealersConsole {
       ),
       btnRedOrange: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xE8321F),
-          roughness: 0.15,
+          color: srgbColor(THREE, 0xF03224),
+          roughness: 0.20,
           metalness: 0.01,
-          clearcoat: 1.0,
-          clearcoatRoughness: 0.08,
-          reflectivity: 0.85,
-          envMapIntensity: 1.0,
+          clearcoat: 0.78,
+          clearcoatRoughness: 0.11,
+          reflectivity: 0.70,
+          envMapIntensity: 0.42,
+          normalMap: enamelMaps.normalMap,
+          normalScale: new THREE.Vector2(0.05, 0.05),
+          roughnessMap: enamelMaps.roughnessMap
+        })
+      ),
+      lanyardRed: this._trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: srgbColor(THREE, 0xD54E35),
+          roughness: 0.30,
+          metalness: 0.01,
+          clearcoat: 0.38,
+          clearcoatRoughness: 0.22,
+          reflectivity: 0.54,
+          envMapIntensity: 0.34,
+          normalMap: enamelMaps.normalMap,
+          normalScale: new THREE.Vector2(0.05, 0.05),
+          roughnessMap: enamelMaps.roughnessMap
+        })
+      ),
+      sideSwitchRed: this._trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: srgbColor(THREE, 0xC3422D),
+          roughness: 0.26,
+          metalness: 0.01,
+          clearcoat: 0.48,
+          clearcoatRoughness: 0.18,
+          reflectivity: 0.58,
+          envMapIntensity: 0.36,
           normalMap: enamelMaps.normalMap,
           normalScale: new THREE.Vector2(0.05, 0.05),
           roughnessMap: enamelMaps.roughnessMap
@@ -1371,13 +1438,13 @@ export class HealersConsole {
       ),
       btnIvory: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xf0dfd0),
-          roughness: 0.28,
+          color: srgbColor(THREE, 0xF1D5C2),
+          roughness: 0.38,
           metalness: 0.0,
-          clearcoat: 0.34,
-          clearcoatRoughness: 0.24,
-          reflectivity: 0.65,
-          envMapIntensity: 0.85,
+          clearcoat: 0.18,
+          clearcoatRoughness: 0.30,
+          reflectivity: 0.44,
+          envMapIntensity: 0.30,
           normalMap: frontPolymer.normalMap,
           normalScale: new THREE.Vector2(0.06, 0.06),
           roughnessMap: frontPolymer.roughnessMap
@@ -1385,50 +1452,50 @@ export class HealersConsole {
       ),
       progressHousing: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x25262b),
-          roughness: 0.40,
-          metalness: 0.06,
-          clearcoat: 0.22,
-          clearcoatRoughness: 0.36,
-          envMapIntensity: 0.72,
+          color: srgbColor(THREE, 0x2B2627),
+          roughness: 0.44,
+          metalness: 0.04,
+          clearcoat: 0.16,
+          clearcoatRoughness: 0.40,
+          envMapIntensity: 0.48,
           normalMap: sidePolymer.normalMap,
           normalScale: new THREE.Vector2(0.06, 0.06)
         })
       ),
       progressGroove: this._trackMat(
         new THREE.MeshStandardMaterial({
-          color: srgbColor(THREE, 0x111216),
-          roughness: 0.80,
-          metalness: 0.05
+          color: srgbColor(THREE, 0x272224),
+          roughness: 0.82,
+          metalness: 0.04
         })
       ),
       progressFillPink: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xFA3E9D),
-          roughness: 0.16,
+          color: srgbColor(THREE, 0xFD67C0),
+          roughness: 0.22,
           metalness: 0.02,
-          clearcoat: 0.92,
-          clearcoatRoughness: 0.10,
-          reflectivity: 0.82,
-          envMapIntensity: 0.95
+          clearcoat: 0.72,
+          clearcoatRoughness: 0.14,
+          reflectivity: 0.64,
+          envMapIntensity: 0.38
         })
       ),
       progressThumb: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xeee6de),
-          roughness: 0.20,
-          metalness: 0.38,
-          clearcoat: 0.75,
-          clearcoatRoughness: 0.12,
-          envMapIntensity: 1.12
+          color: srgbColor(THREE, 0xECD6CA),
+          roughness: 0.26,
+          metalness: 0.24,
+          clearcoat: 0.56,
+          clearcoatRoughness: 0.16,
+          envMapIntensity: 0.52
         })
       ),
       knobBaseDark: this._trackMat(
         new THREE.MeshStandardMaterial({
-          color: srgbColor(THREE, 0x2b292e),
-          roughness: 0.58,
-          metalness: 0.18,
-          envMapIntensity: 0.78,
+          color: srgbColor(THREE, 0x30201A),
+          roughness: 0.56,
+          metalness: 0.16,
+          envMapIntensity: 0.40,
           normalMap: rubberMaps.normalMap,
           normalScale: new THREE.Vector2(0.18, 0.18),
           roughnessMap: rubberMaps.roughnessMap
@@ -1436,12 +1503,12 @@ export class HealersConsole {
       ),
       knobMetalRim: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xeaeef2),
-          roughness: 0.15,
-          metalness: 0.95,
+          color: srgbColor(THREE, 0xEFE0D7),
+          roughness: 0.16,
+          metalness: 0.90,
           clearcoat: 0.22,
           clearcoatRoughness: 0.14,
-          envMapIntensity: 1.38,
+          envMapIntensity: 0.95,
           normalMap: brushedMetal.normalMap,
           normalScale: new THREE.Vector2(0.08, 0.08)
         })
@@ -1451,35 +1518,47 @@ export class HealersConsole {
           map: knobFace.map,
           bumpMap: knobFace.bumpMap,
           bumpScale: 0.006,
-          roughness: 0.17,
+          roughness: 0.22,
           metalness: 0.02,
-          clearcoat: 0.95,
-          clearcoatRoughness: 0.09,
-          reflectivity: 0.85,
-          envMapIntensity: 0.96,
+          clearcoat: 0.74,
+          clearcoatRoughness: 0.12,
+          reflectivity: 0.68,
+          envMapIntensity: 0.38,
           roughnessMap: enamelMaps.roughnessMap
         })
       ),
-      sideMagenta: this._trackMat(
+      sideMagentaPill: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xDA1E7E),
-          roughness: 0.18,
+          color: srgbColor(THREE, 0xB01D6D),
+          roughness: 0.22,
           metalness: 0.02,
-          clearcoat: 0.92,
-          clearcoatRoughness: 0.11,
-          envMapIntensity: 0.95,
+          clearcoat: 0.72,
+          clearcoatRoughness: 0.14,
+          envMapIntensity: 0.42,
+          normalMap: enamelMaps.normalMap,
+          normalScale: new THREE.Vector2(0.04, 0.04)
+        })
+      ),
+      sideMagentaDot: this._trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: srgbColor(THREE, 0xB31B70),
+          roughness: 0.22,
+          metalness: 0.02,
+          clearcoat: 0.72,
+          clearcoatRoughness: 0.14,
+          envMapIntensity: 0.42,
           normalMap: enamelMaps.normalMap,
           normalScale: new THREE.Vector2(0.04, 0.04)
         })
       ),
       tabYellow: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0xFFC408),
-          roughness: 0.24,
+          color: srgbColor(THREE, 0xFEBF18),
+          roughness: 0.28,
           metalness: 0.01,
-          clearcoat: 0.52,
-          clearcoatRoughness: 0.20,
-          envMapIntensity: 0.82,
+          clearcoat: 0.36,
+          clearcoatRoughness: 0.22,
+          envMapIntensity: 0.30,
           normalMap: frontPolymer.normalMap,
           normalScale: new THREE.Vector2(0.06, 0.06),
           roughnessMap: frontPolymer.roughnessMap
@@ -1487,12 +1566,12 @@ export class HealersConsole {
       ),
       tabBlue: this._trackMat(
         new THREE.MeshPhysicalMaterial({
-          color: srgbColor(THREE, 0x2D54F5),
-          roughness: 0.22,
+          color: srgbColor(THREE, 0x3167FD),
+          roughness: 0.26,
           metalness: 0.02,
-          clearcoat: 0.56,
-          clearcoatRoughness: 0.18,
-          envMapIntensity: 0.88,
+          clearcoat: 0.42,
+          clearcoatRoughness: 0.20,
+          envMapIntensity: 0.36,
           normalMap: frontPolymer.normalMap,
           normalScale: new THREE.Vector2(0.06, 0.06),
           roughnessMap: frontPolymer.roughnessMap
@@ -1533,8 +1612,8 @@ export class HealersConsole {
         bevelThickness: 0.06,
         bevelSize: 0.06,
         bevelOffset: 0,
-        bevelSegments: 8,
-        curveSegments: 26
+        bevelSegments: 5,
+        curveSegments: 18
       })
     );
     const frontMesh = new THREE.Mesh(frontGeo, this.materials.porcelain);
@@ -1548,7 +1627,7 @@ export class HealersConsole {
       new THREE.ExtrudeGeometry(seamShape, {
         depth: 0.036,
         bevelEnabled: false,
-        curveSegments: 24
+        curveSegments: 16
       })
     );
     const seamMesh = new THREE.Mesh(seamGeo, this.materials.darkCavity);
@@ -1562,8 +1641,8 @@ export class HealersConsole {
         bevelEnabled: true,
         bevelThickness: 0.045,
         bevelSize: 0.045,
-        bevelSegments: 6,
-        curveSegments: 24
+        bevelSegments: 4,
+        curveSegments: 16
       })
     );
     const midMesh = new THREE.Mesh(midGeo, this.materials.charcoalSide);
@@ -1579,8 +1658,8 @@ export class HealersConsole {
         bevelEnabled: true,
         bevelThickness: 0.025,
         bevelSize: 0.025,
-        bevelSegments: 4,
-        curveSegments: 24
+        bevelSegments: 3,
+        curveSegments: 16
       })
     );
     const trimMesh = new THREE.Mesh(trimGeo, this.materials.rearTrimSlate);
@@ -1596,8 +1675,8 @@ export class HealersConsole {
         bevelEnabled: true,
         bevelThickness: 0.042,
         bevelSize: 0.042,
-        bevelSegments: 5,
-        curveSegments: 24
+        bevelSegments: 3,
+        curveSegments: 16
       })
     );
     const rearMesh = new THREE.Mesh(rearGeo, this.materials.charcoalRear);
@@ -1658,18 +1737,39 @@ export class HealersConsole {
       { r: 0.33, count: 18 },
       { r: 0.44, count: 24 }
     ];
-    rings.forEach(({ r, count }) => {
-      for (let i = 0; i < count; i++) {
-        const a = (i / count) * Math.PI * 2;
-        const hole = new THREE.Mesh(holeGeo, this.materials.darkCavity);
-        hole.position.set(
-          rearSpeakerCenter.x + Math.cos(a) * r,
-          rearSpeakerCenter.y + Math.sin(a) * r,
-          rearSpeakerCenter.z
-        );
-        bodyGroup.add(hole);
-      }
-    });
+    if (typeof THREE.InstancedMesh === 'function' && typeof THREE.Object3D === 'function') {
+      const totalHoles = rings.reduce((sum, item) => sum + item.count, 0);
+      const holesMesh = new THREE.InstancedMesh(holeGeo, this.materials.darkCavity, totalHoles);
+      const dummy = new THREE.Object3D();
+      let hIdx = 0;
+      rings.forEach(({ r, count }) => {
+        for (let i = 0; i < count; i++) {
+          const a = (i / count) * Math.PI * 2;
+          dummy.position.set(
+            rearSpeakerCenter.x + Math.cos(a) * r,
+            rearSpeakerCenter.y + Math.sin(a) * r,
+            rearSpeakerCenter.z
+          );
+          dummy.updateMatrix();
+          holesMesh.setMatrixAt(hIdx++, dummy.matrix);
+        }
+      });
+      holesMesh.instanceMatrix.needsUpdate = true;
+      bodyGroup.add(holesMesh);
+    } else {
+      rings.forEach(({ r, count }) => {
+        for (let i = 0; i < count; i++) {
+          const a = (i / count) * Math.PI * 2;
+          const hole = new THREE.Mesh(holeGeo, this.materials.darkCavity);
+          hole.position.set(
+            rearSpeakerCenter.x + Math.cos(a) * r,
+            rearSpeakerCenter.y + Math.sin(a) * r,
+            rearSpeakerCenter.z
+          );
+          bodyGroup.add(hole);
+        }
+      });
+    }
 
     const padGeo = this._trackGeo(new THREE.CylinderGeometry(0.11, 0.12, 0.024, 20));
     padGeo.rotateX(Math.PI / 2);
@@ -1735,15 +1835,14 @@ export class HealersConsole {
       new THREE.Vector2(radius * 0.34, height * 1.00),
       new THREE.Vector2(0.0, height * 1.00)
     ];
-    const headGeo = this._trackGeo(new THREE.LatheGeometry(headPts, 28));
+    const headGeo = this._trackGeo(new THREE.LatheGeometry(headPts, 20));
     headGeo.rotateX(Math.PI / 2);
     const head = new THREE.Mesh(headGeo, this.materials.brushedSilver);
     head.position.z = 0.003;
-    head.castShadow = true;
     head.receiveShadow = true;
     group.add(head);
 
-    const collarGeo = this._trackGeo(new THREE.TorusGeometry(radius * 0.88, radius * 0.06, 10, 24));
+    const collarGeo = this._trackGeo(new THREE.TorusGeometry(radius * 0.88, radius * 0.06, 8, 18));
     const collar = new THREE.Mesh(collarGeo, this.materials.polishedMetal);
     collar.position.z = height * 0.76;
     group.add(collar);
@@ -1850,13 +1949,14 @@ export class HealersConsole {
 
     const displayMat = this._trackMat(
       new THREE.MeshStandardMaterial({
-        color: srgbColor(THREE, hasValidDims ? 0xffffff : 0x070709),
+        color: srgbColor(THREE, 0x050508),
         map: this.screenTexture,
         emissiveMap: this.screenTexture,
         emissive: new THREE.Color(0xffffff),
         emissiveIntensity: hasValidDims ? 0.76 : 0,
-        roughness: 0.55,
-        metalness: 0.04
+        roughness: 0.88,
+        metalness: 0.0,
+        envMapIntensity: 0.02
       })
     );
     const displayGeo = this._trackGeo(new THREE.PlaneGeometry(2.20, 1.38));
@@ -1915,8 +2015,8 @@ export class HealersConsole {
     barGroup.add(panelMesh);
 
     const timeCanvas = document.createElement('canvas');
-    timeCanvas.width = 1024;
-    timeCanvas.height = 96;
+    timeCanvas.width = 512;
+    timeCanvas.height = 48;
     const timeCtx = timeCanvas.getContext('2d');
     const timeTex = this._trackTex(new THREE.CanvasTexture(timeCanvas));
     timeTex.colorSpace = THREE.SRGBColorSpace;
@@ -2065,15 +2165,15 @@ export class HealersConsole {
       const H = pb.timeCanvas.height;
       ctx.clearRect(0, 0, W, H);
 
-      ctx.font = '500 44px Inter, ui-monospace, SFMono-Regular, Menlo, sans-serif';
-      ctx.fillStyle = '#e7e2da';
+      ctx.font = '500 22px Inter, ui-monospace, SFMono-Regular, Menlo, sans-serif';
+      ctx.fillStyle = '#CFC6C7';
       ctx.textBaseline = 'middle';
 
       ctx.textAlign = 'left';
-      ctx.fillText(elapsedStr, 46, H * 0.52);
+      ctx.fillText(elapsedStr, 23, H * 0.52);
 
       ctx.textAlign = 'right';
-      ctx.fillText(totalStr, W - 46, H * 0.52);
+      ctx.fillText(totalStr, W - 23, H * 0.52);
 
       pb.timeTex.needsUpdate = true;
     }
@@ -2097,7 +2197,8 @@ export class HealersConsole {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    const darkCol = '#201e1d';
+    const darkCol = '#302928';
+    const playDarkCol = '#362E2A';
     const whiteCol = '#ffffff';
 
     const drawRoundedRect = (x, y, w, h, r) => {
@@ -2140,20 +2241,20 @@ export class HealersConsole {
         break;
       }
       case 'pause': {
-        ctx.fillStyle = darkCol;
+        ctx.fillStyle = playDarkCol;
         drawRoundedRect(82, 66, 30, 124, 12);
         drawRoundedRect(144, 66, 30, 124, 12);
         break;
       }
       case 'play': {
-        ctx.fillStyle = darkCol;
+        ctx.fillStyle = playDarkCol;
         ctx.beginPath();
         ctx.moveTo(92, 68);
         ctx.lineTo(188, cy);
         ctx.lineTo(92, 188);
         ctx.closePath();
         ctx.lineWidth = 14;
-        ctx.strokeStyle = darkCol;
+        ctx.strokeStyle = playDarkCol;
         ctx.stroke();
         ctx.fill();
         break;
@@ -2466,7 +2567,7 @@ export class HealersConsole {
       shape: 'circle',
       radius: 0.315,
       capHeight: 0.132,
-      material: this.materials.btnYellow,
+      material: this.materials.btnPlayYellow,
       iconType: this.state.isPlaying ? 'pause' : 'play',
       iconSize: 0.34,
       travel: 0.052
@@ -2608,7 +2709,7 @@ export class HealersConsole {
       new THREE.CylinderGeometry(faceR, faceR * 0.99, 0.036, 52)
     );
     faceWallGeo.rotateX(Math.PI / 2);
-    const faceWall = new THREE.Mesh(faceWallGeo, this.materials.btnYellow);
+    const faceWall = new THREE.Mesh(faceWallGeo, this.materials.btnKnobYellow);
     faceWall.position.z = 0.114;
     rotaryGroup.add(faceWall);
 
@@ -2672,13 +2773,26 @@ export class HealersConsole {
 
     const ridgeCount = 32;
     const ridgeGeo = this._trackGeo(new THREE.BoxGeometry(wheelW * 0.84, 0.014, 0.016));
-    for (let i = 0; i < ridgeCount; i++) {
-      const a = (i / ridgeCount) * Math.PI * 2;
-      const ridge = new THREE.Mesh(ridgeGeo, this.materials.polishedMetal);
-      ridge.position.set(0, Math.cos(a) * wheelR * 0.985, Math.sin(a) * wheelR * 0.985);
-      ridge.rotation.x = -a;
-      ridge.castShadow = true;
-      wheelGroup.add(ridge);
+    if (typeof THREE.InstancedMesh === 'function' && typeof THREE.Object3D === 'function') {
+      const ridgesMesh = new THREE.InstancedMesh(ridgeGeo, this.materials.polishedMetal, ridgeCount);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < ridgeCount; i++) {
+        const a = (i / ridgeCount) * Math.PI * 2;
+        dummy.position.set(0, Math.cos(a) * wheelR * 0.985, Math.sin(a) * wheelR * 0.985);
+        dummy.rotation.set(-a, 0, 0);
+        dummy.updateMatrix();
+        ridgesMesh.setMatrixAt(i, dummy.matrix);
+      }
+      ridgesMesh.instanceMatrix.needsUpdate = true;
+      wheelGroup.add(ridgesMesh);
+    } else {
+      for (let i = 0; i < ridgeCount; i++) {
+        const a = (i / ridgeCount) * Math.PI * 2;
+        const ridge = new THREE.Mesh(ridgeGeo, this.materials.polishedMetal);
+        ridge.position.set(0, Math.cos(a) * wheelR * 0.985, Math.sin(a) * wheelR * 0.985);
+        ridge.rotation.x = -a;
+        wheelGroup.add(ridge);
+      }
     }
 
     const flangeGeo = this._trackGeo(new THREE.CylinderGeometry(wheelR * 0.99, wheelR * 0.99, 0.018, 36));
@@ -2770,7 +2884,7 @@ export class HealersConsole {
       shape: 'circle',
       radius: 0.215,
       capHeight: 0.112,
-      material: this.materials.btnYellow,
+      material: this.materials.btnRepeatYellow,
       iconType: repIcon,
       iconSize: 0.255,
       travel: 0.044
@@ -2797,11 +2911,24 @@ export class HealersConsole {
     this.consoleGroup.add(sideGroup);
 
     const ventGeo = this._trackGeo(new THREE.BoxGeometry(0.036, 0.028, 0.18));
-    for (let i = 0; i < 9; i++) {
-      const vent = new THREE.Mesh(ventGeo, this.materials.darkCavity);
-      vent.position.set(-1.542, 0.94 - i * 0.092, -0.02);
-      vent.rotation.x = 0.24;
-      sideGroup.add(vent);
+    if (typeof THREE.InstancedMesh === 'function' && typeof THREE.Object3D === 'function') {
+      const ventsMesh = new THREE.InstancedMesh(ventGeo, this.materials.darkCavity, 9);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < 9; i++) {
+        dummy.position.set(-1.542, 0.94 - i * 0.092, -0.02);
+        dummy.rotation.set(0.24, 0, 0);
+        dummy.updateMatrix();
+        ventsMesh.setMatrixAt(i, dummy.matrix);
+      }
+      ventsMesh.instanceMatrix.needsUpdate = true;
+      sideGroup.add(ventsMesh);
+    } else {
+      for (let i = 0; i < 9; i++) {
+        const vent = new THREE.Mesh(ventGeo, this.materials.darkCavity);
+        vent.position.set(-1.542, 0.94 - i * 0.092, -0.02);
+        vent.rotation.x = 0.24;
+        sideGroup.add(vent);
+      }
     }
 
     // Top orange side button (Mute / Unmute)
@@ -2835,7 +2962,7 @@ export class HealersConsole {
     switchGroup.add(switchNubGroup);
 
     const switchNubGeo = this._trackGeo(new THREE.CylinderGeometry(0.032, 0.032, 0.09, 16));
-    const switchNub = new THREE.Mesh(switchNubGeo, this.materials.btnRedOrange);
+    const switchNub = new THREE.Mesh(switchNubGeo, this.materials.sideSwitchRed);
     switchNub.castShadow = true;
     switchNub.userData = { controlType: 'button', controlId: 'sideTop' };
     switchNubGroup.add(switchNub);
@@ -2882,7 +3009,7 @@ export class HealersConsole {
       })
     );
     sidePillGeo.rotateY(-Math.PI / 2);
-    const sidePillMesh = new THREE.Mesh(sidePillGeo, this.materials.sideMagenta);
+    const sidePillMesh = new THREE.Mesh(sidePillGeo, this.materials.sideMagentaPill);
     sidePillMesh.castShadow = true;
     sidePillMesh.userData = { controlType: 'button', controlId: 'sidePill' };
     pillCapGroup.add(sidePillMesh);
@@ -2920,7 +3047,7 @@ export class HealersConsole {
 
     const sideDotGeo = this._trackGeo(new THREE.CylinderGeometry(0.056, 0.062, 0.056, 24));
     sideDotGeo.rotateZ(Math.PI / 2);
-    const sideDotMesh = new THREE.Mesh(sideDotGeo, this.materials.sideMagenta);
+    const sideDotMesh = new THREE.Mesh(sideDotGeo, this.materials.sideMagentaDot);
     sideDotMesh.castShadow = true;
     sideDotMesh.userData = { controlType: 'button', controlId: 'sideDot' };
     dotCapGroup.add(sideDotMesh);
@@ -2997,7 +3124,7 @@ export class HealersConsole {
 
     const collarGeo = this._trackGeo(new THREE.CylinderGeometry(0.042, 0.042, 0.125, 16));
     collarGeo.rotateZ(Math.PI / 2);
-    const collarMesh = new THREE.Mesh(collarGeo, this.materials.btnRedOrange);
+    const collarMesh = new THREE.Mesh(collarGeo, this.materials.lanyardRed);
     collarMesh.position.y = 0.005;
     collarMesh.castShadow = true;
     lanyardGroup.add(collarMesh);
@@ -3174,6 +3301,7 @@ export class HealersConsole {
       if (this.state.reducedMotion) {
         this.camCurrent.radius = this.camTarget.radius;
       }
+      this._needsRender = true;
     };
     dom.addEventListener('wheel', this._onWheelBound, { passive: false });
   }
@@ -3514,6 +3642,7 @@ export class HealersConsole {
     }
 
     const act = this.activeInteraction;
+    this._needsRender = true;
 
     if (act.type === 'pinch' && this.activePointers.size >= 2) {
       const pts = Array.from(this.activePointers.values());
@@ -3658,6 +3787,7 @@ export class HealersConsole {
 
     if (!this.activeInteraction) return;
     const act = this.activeInteraction;
+    this._needsRender = true;
 
     if (act.type === 'pinch') {
       if (this.activePointers.size < 2) {
@@ -3770,6 +3900,7 @@ export class HealersConsole {
     this._firstResizeDone = true;
 
     this.renderer.setSize(w, h);
+    this._needsRender = true;
   }
 
   _startAnimationLoop() {
@@ -3779,10 +3910,10 @@ export class HealersConsole {
   }
 
   _updateScreenTexture(now) {
-    if (this._disposed || !this.displayMesh?.material || !this.crtCanvas) return;
+    if (this._disposed || !this.displayMesh?.material || !this.crtCanvas) return false;
     const w = this.crtCanvas.width;
     const h = this.crtCanvas.height;
-    if (!w || !h || w <= 0 || h <= 0) return;
+    if (!w || !h || w <= 0 || h <= 0) return false;
 
     if (!this.screenTexture || w !== this._lastCrtWidth || h !== this._lastCrtHeight) {
       const oldTex = this.screenTexture;
@@ -3795,7 +3926,7 @@ export class HealersConsole {
       mat.map = newTex;
       mat.emissiveMap = newTex;
       mat.emissiveIntensity = 0.76;
-      mat.color?.setHex?.(0xffffff);
+      mat.color?.setHex?.(0x050508);
       mat.needsUpdate = true;
 
       if (oldTex) {
@@ -3807,17 +3938,19 @@ export class HealersConsole {
         this._trackTex(newTex);
       }
       this.lastScreenUpload = now;
-      return;
+      return true;
     }
 
-    if (!this.screenTexture) return;
+    if (!this.screenTexture) return false;
     const mobileActive = this.isMobile && this.activeInteraction !== null;
     const interval = mobileActive ? 48 : 32;
     if (this.initialScreenUploads < 3 || (!this.state.reducedMotion && now - this.lastScreenUpload >= interval)) {
       this.screenTexture.needsUpdate = true;
       this.lastScreenUpload = now;
       if (this.initialScreenUploads < 3) this.initialScreenUploads++;
+      return true;
     }
+    return false;
   }
 
   animate(now) {
@@ -3833,64 +3966,133 @@ export class HealersConsole {
     const dt = this._lastTime ? clamp((currentNow - this._lastTime) / 1000, 0.001, 0.05) : (1 / 60);
     this._lastTime = currentNow;
 
+    let cameraDirty = false;
     if (this.state.reducedMotion) {
       this.camVelocity.theta = 0;
       this.camVelocity.phi = 0;
-      this.camCurrent.theta = this.camTarget.theta;
-      this.camCurrent.phi = this.camTarget.phi;
-      this.camCurrent.radius = this.camTarget.radius;
+      if (
+        this.camCurrent.theta !== this.camTarget.theta ||
+        this.camCurrent.phi !== this.camTarget.phi ||
+        this.camCurrent.radius !== this.camTarget.radius
+      ) {
+        this.camCurrent.theta = this.camTarget.theta;
+        this.camCurrent.phi = this.camTarget.phi;
+        this.camCurrent.radius = this.camTarget.radius;
+        cameraDirty = true;
+      }
     } else {
       if (!this.activeInteraction || this.activeInteraction.type !== 'orbit') {
-        this.camTarget.theta += this.camVelocity.theta;
-        this.camTarget.phi = clamp(
-          this.camTarget.phi + this.camVelocity.phi,
-          this.camLimits.minPhi,
-          this.camLimits.maxPhi
-        );
-        const damp = Math.pow(0.06, dt);
-        this.camVelocity.theta *= damp;
-        this.camVelocity.phi *= damp;
+        if (Math.abs(this.camVelocity.theta) > 1e-5 || Math.abs(this.camVelocity.phi) > 1e-5) {
+          this.camTarget.theta += this.camVelocity.theta;
+          this.camTarget.phi = clamp(
+            this.camTarget.phi + this.camVelocity.phi,
+            this.camLimits.minPhi,
+            this.camLimits.maxPhi
+          );
+          const damp = Math.pow(0.06, dt);
+          this.camVelocity.theta *= damp;
+          this.camVelocity.phi *= damp;
+          cameraDirty = true;
+        } else {
+          this.camVelocity.theta = 0;
+          this.camVelocity.phi = 0;
+        }
       }
 
-      const camLerp = 1 - Math.exp(-10 * dt);
-      this.camCurrent.theta = lerp(this.camCurrent.theta, this.camTarget.theta, camLerp);
-      this.camCurrent.phi = lerp(this.camCurrent.phi, this.camTarget.phi, camLerp);
-      this.camCurrent.radius = lerp(this.camCurrent.radius, this.camTarget.radius, camLerp);
+      if (
+        Math.abs(this.camCurrent.theta - this.camTarget.theta) > 1e-4 ||
+        Math.abs(this.camCurrent.phi - this.camTarget.phi) > 1e-4 ||
+        Math.abs(this.camCurrent.radius - this.camTarget.radius) > 1e-4
+      ) {
+        const camLerp = 1 - Math.exp(-10 * dt);
+        this.camCurrent.theta = lerp(this.camCurrent.theta, this.camTarget.theta, camLerp);
+        this.camCurrent.phi = lerp(this.camCurrent.phi, this.camTarget.phi, camLerp);
+        this.camCurrent.radius = lerp(this.camCurrent.radius, this.camTarget.radius, camLerp);
+        cameraDirty = true;
+      } else if (
+        this.camCurrent.theta !== this.camTarget.theta ||
+        this.camCurrent.phi !== this.camTarget.phi ||
+        this.camCurrent.radius !== this.camTarget.radius
+      ) {
+        this.camCurrent.theta = this.camTarget.theta;
+        this.camCurrent.phi = this.camTarget.phi;
+        this.camCurrent.radius = this.camTarget.radius;
+        cameraDirty = true;
+      }
     }
-    this._updateCameraPosition();
+    if (cameraDirty || this._needsRender) {
+      this._updateCameraPosition();
+    }
 
+    let buttonsDirty = false;
     const btnSpeed = this.state.reducedMotion ? 1.0 : (1 - Math.exp(-22 * dt));
     this.buttons.forEach((btn) => {
       if (btn.pulseTimer > 0) {
         btn.pulseTimer = Math.max(0, btn.pulseTimer - dt);
+        buttonsDirty = true;
       }
       const targetDepress = btn.pressed || btn.pulseTimer > 0 ? 1 : 0;
-      btn.depress = this.state.reducedMotion ? targetDepress : lerp(btn.depress, targetDepress, btnSpeed);
-      btn.capGroup.position[btn.axis] = btn.restPos - btn.depress * btn.travel;
+      if (Math.abs(btn.depress - targetDepress) > 1e-3) {
+        btn.depress = this.state.reducedMotion ? targetDepress : lerp(btn.depress, targetDepress, btnSpeed);
+        btn.capGroup.position[btn.axis] = btn.restPos - btn.depress * btn.travel;
+        buttonsDirty = true;
+      } else if (btn.depress !== targetDepress) {
+        btn.depress = targetDepress;
+        btn.capGroup.position[btn.axis] = btn.restPos - btn.depress * btn.travel;
+        buttonsDirty = true;
+      }
     });
 
+    let knobDirty = false;
     if (this.volumeKnob) {
-      const kLerp = this.state.reducedMotion ? 1.0 : (1 - Math.exp(-16 * dt));
-      this.volumeKnob.currentAngle = lerp(
-        this.volumeKnob.currentAngle,
-        this.volumeKnob.targetAngle,
-        kLerp
-      );
-      this.volumeKnob.rotaryGroup.rotation.z = this.volumeKnob.currentAngle;
+      if (Math.abs(this.volumeKnob.currentAngle - this.volumeKnob.targetAngle) > 1e-4) {
+        const kLerp = this.state.reducedMotion ? 1.0 : (1 - Math.exp(-16 * dt));
+        this.volumeKnob.currentAngle = lerp(
+          this.volumeKnob.currentAngle,
+          this.volumeKnob.targetAngle,
+          kLerp
+        );
+        this.volumeKnob.rotaryGroup.rotation.z = this.volumeKnob.currentAngle;
+        knobDirty = true;
+      } else if (this.volumeKnob.currentAngle !== this.volumeKnob.targetAngle) {
+        this.volumeKnob.currentAngle = this.volumeKnob.targetAngle;
+        this.volumeKnob.rotaryGroup.rotation.z = this.volumeKnob.currentAngle;
+        knobDirty = true;
+      }
     }
 
+    let dialDirty = false;
     if (this.scrollDial) {
-      const dLerp = this.state.reducedMotion ? 1.0 : (1 - Math.exp(-14 * dt));
-      this.scrollDial.currentAngle = lerp(
-        this.scrollDial.currentAngle,
-        this.scrollDial.targetAngle,
-        dLerp
-      );
-      this.scrollDial.wheelGroup.rotation.x = this.scrollDial.currentAngle;
+      if (Math.abs(this.scrollDial.currentAngle - this.scrollDial.targetAngle) > 1e-4) {
+        const dLerp = this.state.reducedMotion ? 1.0 : (1 - Math.exp(-14 * dt));
+        this.scrollDial.currentAngle = lerp(
+          this.scrollDial.currentAngle,
+          this.scrollDial.targetAngle,
+          dLerp
+        );
+        this.scrollDial.wheelGroup.rotation.x = this.scrollDial.currentAngle;
+        dialDirty = true;
+      } else if (this.scrollDial.currentAngle !== this.scrollDial.targetAngle) {
+        this.scrollDial.currentAngle = this.scrollDial.targetAngle;
+        this.scrollDial.wheelGroup.rotation.x = this.scrollDial.currentAngle;
+        dialDirty = true;
+      }
     }
 
-    this._updateScreenTexture(currentNow);
-    this.renderer?.render?.(this.scene, this.camera);
+    if (buttonsDirty || knobDirty || dialDirty) {
+      this._needsShadowUpdate = true;
+    }
+
+    const screenUploaded = this._updateScreenTexture(currentNow);
+    const activeDrag = this.activeInteraction !== null;
+    if (this._needsRender || cameraDirty || buttonsDirty || knobDirty || dialDirty || screenUploaded || activeDrag) {
+      if (this._needsShadowUpdate && this.renderer?.shadowMap) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this._needsShadowUpdate = false;
+      }
+      this.renderer?.render?.(this.scene, this.camera);
+      this._needsRender = false;
+    }
   }
 
   /* --------------------------------------------------------------------
@@ -3937,6 +4139,8 @@ export class HealersConsole {
     if (this.screenTexture && this.state.reducedMotion) {
       this.screenTexture.needsUpdate = true;
     }
+    this._needsShadowUpdate = true;
+    this._needsRender = true;
   }
 
   setVolume(value) {
@@ -3963,6 +4167,8 @@ export class HealersConsole {
     if (this._disposed) return;
     this.state.progress = clamp(Number(value) || 0, 0, 1);
     this._syncVisualControls(false);
+    this._needsShadowUpdate = true;
+    this._needsRender = true;
   }
 
   setDuration(seconds) {
@@ -3977,6 +4183,8 @@ export class HealersConsole {
       btn.depress = 1;
       btn.capGroup.position[btn.axis] = btn.restPos - btn.travel;
     }
+    this._needsShadowUpdate = true;
+    this._needsRender = true;
   }
 
   resetView() {
@@ -3999,6 +4207,7 @@ export class HealersConsole {
       this.camCurrent = { ...this.camTarget };
       this._updateCameraPosition();
     }
+    this._needsRender = true;
   }
 
   flipToBackside() {
@@ -4015,6 +4224,7 @@ export class HealersConsole {
       this.camCurrent = { ...this.camTarget };
       this._updateCameraPosition();
     }
+    this._needsRender = true;
   }
 
   zoomBy(factor) {
@@ -4031,6 +4241,7 @@ export class HealersConsole {
       this.camCurrent.radius = this.camTarget.radius;
       this._updateCameraPosition();
     }
+    this._needsRender = true;
   }
 
   destroy() {

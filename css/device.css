@@ -1390,7 +1390,7 @@ body.device-ui.is-3d-active .player-3d-stage {
 
 body.device-ui.is-3d-active .player-3d-stage[data-player-variant="retro"],
 body.device-ui.is-3d-active[data-player-variant="retro"] .player-3d-stage {
-    background: radial-gradient(circle at 50% 45%, #eeeff3 0%, #e4e6ec 56%, #dadce3 100%);
+    background: radial-gradient(circle at 50% 45%, #E3DFF0 0%, #DBD6E6 58%, #CFC9DE 100%);
 }
 
 body.device-ui #canvas-host {
@@ -1427,7 +1427,7 @@ body.device-ui #canvas-host.is-hover-progress {
     cursor: ew-resize;
 }
 
-/* Compact read-only track metadata HUD, strictly scoped to Retro Console mode */
+/* Read-only track metadata HUD (rendered on CRT dot-matrix in Retro mode; visually hidden below console while preserving screen-reader live region) */
 body.device-ui .hud-now-playing {
     display: none;
 }
@@ -1435,25 +1435,17 @@ body.device-ui .hud-now-playing {
 body.device-ui.is-3d-active .player-3d-stage[data-player-variant="retro"] .hud-now-playing,
 body.device-ui.is-3d-active[data-player-variant="retro"] .hud-now-playing {
     position: fixed;
-    bottom: calc(clamp(14px, 2.6vh, 24px) + 44px);
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 20;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
     pointer-events: none;
-    display: inline-flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 1px;
-    max-width: min(360px, calc(100vw - 24px));
-    padding: 8px 18px;
-    border-radius: 999px;
-    background: rgba(24, 24, 25, 0.075);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    border: 1px solid rgba(23, 23, 23, 0.09);
-    text-align: center;
-    box-sizing: border-box;
+    display: block;
 }
 
 body.device-ui .hud-now-title,
@@ -1551,29 +1543,10 @@ body.device-ui .hud-hint-text {
 }
 
 @media (max-width: 899px), (hover: none) and (pointer: coarse) {
-    body.device-ui .hud-pill,
-    body.device-ui.is-3d-active .player-3d-stage[data-player-variant="retro"] .hud-now-playing,
-    body.device-ui.is-3d-active[data-player-variant="retro"] .hud-now-playing {
+    body.device-ui .hud-pill {
         backdrop-filter: none;
         -webkit-backdrop-filter: none;
         background: rgba(235, 235, 238, 0.9);
-    }
-}
-
-@media (max-width: 480px) {
-    body.device-ui.is-3d-active .player-3d-stage[data-player-variant="retro"] .hud-now-playing,
-    body.device-ui.is-3d-active[data-player-variant="retro"] .hud-now-playing {
-        bottom: calc(clamp(14px, 2.6vh, 24px) + 42px);
-        max-width: calc(100vw - 24px);
-        padding: 7px 14px;
-    }
-
-    body.device-ui .hud-now-title {
-        font-size: 12.5px;
-    }
-
-    body.device-ui .hud-now-artist {
-        font-size: 11px;
     }
 }
 
@@ -1749,20 +1722,6 @@ body.device-ui .device-mode-option:disabled {
     body.device-ui .studio-hud {
         bottom: 8px;
     }
-
-    body.device-ui.is-3d-active .player-3d-stage[data-player-variant="retro"] .hud-now-playing,
-    body.device-ui.is-3d-active[data-player-variant="retro"] .hud-now-playing {
-        bottom: 44px;
-        padding: 5px 14px;
-    }
-
-    body.device-ui .hud-now-title {
-        font-size: 12px;
-    }
-
-    body.device-ui .hud-now-artist {
-        font-size: 10.5px;
-    }
 }
 
 @media (max-width: 360px) {
@@ -1797,4 +1756,434 @@ body.device-ui .device-setting-pill-btn:hover {
 
 body.device-ui .device-setting-pill-btn:active {
     transform: scale(0.96);
+}
+
+/* ============================================================================
+   Retro Console Top HUD Controls (Volume Pill, Search & Menu Buttons)
+   ============================================================================ */
+body.device-ui.is-3d-active[data-player-variant="retro"] .top-volume-container {
+    background-color: #F2D7CC;
+    background-image: linear-gradient(165deg, #F7E5DC 0%, #F2D7CC 58%, #E6C3B5 100%);
+    background-blend-mode: normal;
+    border: 1.5px solid rgba(147, 125, 122, 0.52);
+    box-shadow:
+        0 10px 18px -6px rgba(48, 32, 26, 0.24),
+        0 3px 6px rgba(48, 32, 26, 0.14),
+        inset 0 1.5px 1px rgba(255, 252, 248, 0.88),
+        inset 0 -2px 4px rgba(147, 125, 122, 0.22);
+    padding: 0 15px 0 9px;
+    gap: 10px;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .top-volume-container .volume-btn {
+    color: #302928;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .top-volume-container.is-muted .volume-btn {
+    color: #937D7A;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .top-volume-container .volume-btn:focus-visible,
+body.device-ui.is-3d-active[data-player-variant="retro"] #volume-bar:focus-visible,
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-round-btn:focus-visible {
+    outline: 2px solid #185FEF;
+    outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    body.device-ui.is-3d-active[data-player-variant="retro"] .top-volume-container .volume-btn:hover {
+        color: #181518;
+        background-color: rgba(48, 41, 40, 0.08);
+    }
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #volume-bar::-webkit-slider-runnable-track {
+    height: 7px;
+    border-radius: 999px;
+    background: linear-gradient(
+        to right,
+        #FD67C0 0%,
+        #FD67C0 var(--volume, 100%),
+        #272224 var(--volume, 100%),
+        #272224 100%
+    );
+    box-shadow:
+        0 0 0 2.5px #2B2627,
+        inset 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #volume-bar::-moz-range-track {
+    height: 7px;
+    border-radius: 999px;
+    background: linear-gradient(
+        to right,
+        #FD67C0 0%,
+        #FD67C0 var(--volume, 100%),
+        #272224 var(--volume, 100%),
+        #272224 100%
+    );
+    box-shadow:
+        0 0 0 2.5px #2B2627,
+        inset 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #volume-bar::-webkit-slider-thumb {
+    width: 14px;
+    height: 14px;
+    margin-top: -3.5px;
+    background: radial-gradient(circle at 35% 30%, #F7E8DF 0%, #ECD6CA 68%, #CBB3A6 100%);
+    box-shadow:
+        0 1.5px 4px rgba(24, 21, 24, 0.62),
+        0 0 0 1.5px rgba(24, 21, 24, 0.36),
+        inset 0 1px 1px rgba(255, 255, 255, 0.88);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #volume-bar::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    background: radial-gradient(circle at 35% 30%, #F7E8DF 0%, #ECD6CA 68%, #CBB3A6 100%);
+    box-shadow:
+        0 1.5px 4px rgba(24, 21, 24, 0.62),
+        0 0 0 1.5px rgba(24, 21, 24, 0.36),
+        inset 0 1px 1px rgba(255, 255, 255, 0.88);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-round-btn,
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-close-btn {
+    background: radial-gradient(circle at 34% 28%, #FAF0EA 0%, #F1D5C2 62%, #DFC0AE 100%) !important;
+    color: #302928 !important;
+    border: 2px solid #2B2627 !important;
+    box-shadow:
+        0 0 0 2px rgba(147, 125, 122, 0.38),
+        0 10px 16px -4px rgba(48, 32, 26, 0.25),
+        0 3px 6px rgba(48, 32, 26, 0.15),
+        inset 0 2px 2px rgba(255, 252, 248, 0.92),
+        inset 0 -3px 5px rgba(147, 125, 122, 0.28) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-round-btn:hover,
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-close-btn:hover {
+    filter: brightness(1.03) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-round-btn:active,
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-close-btn:active {
+    transform: translateY(2px) !important;
+    box-shadow:
+        0 0 0 2px rgba(147, 125, 122, 0.42),
+        0 3px 6px rgba(48, 32, 26, 0.24),
+        inset 0 2px 4px rgba(48, 32, 26, 0.26) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #hamburger-button.is-open {
+    background: radial-gradient(circle at 34% 28%, #FFE28A 0%, #FECF5B 64%, #E4AA28 100%) !important;
+    color: #362E2A !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-round-btn svg,
+body.device-ui.is-3d-active[data-player-variant="retro"] #hamburger-button .hamburger-icon,
+body.device-ui.is-3d-active[data-player-variant="retro"] #hamburger-button line {
+    color: #302928 !important;
+    stroke: currentColor !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .search-header {
+    background-color: #F2D7CC !important;
+    background-image: linear-gradient(165deg, #F7E5DC 0%, #F2D7CC 58%, #E6C3B5 100%) !important;
+    background-blend-mode: normal !important;
+    border: 1.5px solid rgba(147, 125, 122, 0.52) !important;
+    box-shadow:
+        0 10px 18px -6px rgba(48, 32, 26, 0.24),
+        0 3px 6px rgba(48, 32, 26, 0.14),
+        inset 0 1.5px 1px rgba(255, 252, 248, 0.88) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .search-input-wrapper .search-icon {
+    color: #6B5956 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .global-search-input {
+    color: #302928 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .global-search-input::placeholder {
+    color: #826E6A !important;
+}
+
+/* ============================================================================
+   Retro Console Menu Panel (#device-panel) & Search Body (#search-overlay)
+   ============================================================================ */
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-panel-inner {
+    background-color: #F2D7CC;
+    background-image: linear-gradient(165deg, #F7E5DC 0%, #F2D7CC 58%, #E6C3B5 100%);
+    background-blend-mode: normal;
+    border: 1.5px solid rgba(147, 125, 122, 0.52);
+    box-shadow:
+        0 24px 40px -14px rgba(48, 32, 26, 0.28),
+        0 10px 18px -6px rgba(48, 32, 26, 0.16),
+        inset 0 1.5px 1px rgba(255, 252, 248, 0.88),
+        inset 0 -3px 6px rgba(147, 125, 122, 0.22);
+    color: #302928;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-tab {
+    background: radial-gradient(circle at 35% 25%, #FAF0EA 0%, #F1D5C2 68%, #DFC0AE 100%);
+    color: #302928;
+    border: 1.5px solid rgba(43, 38, 39, 0.72);
+    box-shadow:
+        0 3px 6px rgba(48, 32, 26, 0.16),
+        inset 0 1px 1px rgba(255, 252, 248, 0.88);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-tab:hover {
+    background: radial-gradient(circle at 35% 25%, #FFF6F1 0%, #F5DDD0 68%, #E5C8B7 100%);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-tab[aria-selected="true"] {
+    background: radial-gradient(circle at 35% 25%, #FFE28A 0%, #FECF5B 66%, #E5AC2A 100%);
+    color: #362E2A;
+    border-color: #2B2627;
+    box-shadow:
+        0 4px 8px rgba(48, 32, 26, 0.20),
+        inset 0 1.5px 1px rgba(255, 248, 224, 0.85);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-views,
+body.device-ui.is-3d-active[data-player-variant="retro"] .songs-list-container,
+body.device-ui.is-3d-active[data-player-variant="retro"] .playlist-container,
+body.device-ui.is-3d-active[data-player-variant="retro"] .artists-container,
+body.device-ui.is-3d-active[data-player-variant="retro"] #songs-overlay:not(.hidden),
+body.device-ui.is-3d-active[data-player-variant="retro"] #playlist-overlay:not(.hidden),
+body.device-ui.is-3d-active[data-player-variant="retro"] #artists-overlay:not(.hidden),
+body.device-ui.is-3d-active[data-player-variant="retro"] .search-body {
+    scrollbar-color: rgba(147, 125, 122, 0.65) transparent !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #songs-overlay .songs-header,
+body.device-ui.is-3d-active[data-player-variant="retro"] #playlist-overlay .playlists-hub-header,
+body.device-ui.is-3d-active[data-player-variant="retro"] #artists-overlay .artists-hub-header {
+    border-bottom-color: rgba(147, 125, 122, 0.28);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #songs-overlay .songs-title,
+body.device-ui.is-3d-active[data-player-variant="retro"] #playlist-overlay .songs-title,
+body.device-ui.is-3d-active[data-player-variant="retro"] #artists-overlay .songs-title {
+    color: #302928;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .artists-count-badge,
+body.device-ui.is-3d-active[data-player-variant="retro"] .sort-label,
+body.device-ui.is-3d-active[data-player-variant="retro"] .song-artist,
+body.device-ui.is-3d-active[data-player-variant="retro"] .song-duration,
+body.device-ui.is-3d-active[data-player-variant="retro"] .card-count,
+body.device-ui.is-3d-active[data-player-variant="retro"] .artist-card-count {
+    color: #7A6460;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .sort-select,
+body.device-ui.is-3d-active[data-player-variant="retro"] .pl-search-input {
+    background: rgba(255, 250, 246, 0.78) !important;
+    color: #302928 !important;
+    border: 1.5px solid rgba(147, 125, 122, 0.42) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .pl-search-input::placeholder {
+    color: #826E6A !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .artists-search-wrapper .search-icon,
+body.device-ui.is-3d-active[data-player-variant="retro"] .pl-search-wrapper .search-icon {
+    color: #7A6460 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #refresh-songs-btn,
+body.device-ui.is-3d-active[data-player-variant="retro"] #create-playlist-btn,
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-setting-pill-btn {
+    background: radial-gradient(circle at 35% 25%, #FAF0EA 0%, #F1D5C2 68%, #DFC0AE 100%);
+    color: #302928;
+    border: 1.5px solid rgba(43, 38, 39, 0.72);
+    box-shadow:
+        0 3px 6px rgba(48, 32, 26, 0.16),
+        inset 0 1px 1px rgba(255, 252, 248, 0.88);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #refresh-songs-btn:hover,
+body.device-ui.is-3d-active[data-player-variant="retro"] #create-playlist-btn:hover,
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-setting-pill-btn:hover {
+    background: radial-gradient(circle at 35% 25%, #FFF6F1 0%, #F5DDD0 68%, #E5C8B7 100%);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .song-item,
+body.device-ui.is-3d-active[data-player-variant="retro"] .playlist-card,
+body.device-ui.is-3d-active[data-player-variant="retro"] .artist-grid-card,
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-setting-row {
+    background: rgba(255, 250, 246, 0.56);
+    border: 1px solid rgba(147, 125, 122, 0.28);
+    color: #302928;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .song-item:hover,
+body.device-ui.is-3d-active[data-player-variant="retro"] .playlist-card:hover,
+body.device-ui.is-3d-active[data-player-variant="retro"] .artist-grid-card:hover {
+    background: rgba(255, 250, 246, 0.86);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .song-item.active {
+    background: rgba(254, 207, 91, 0.30);
+    border-color: rgba(210, 148, 12, 0.55);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .song-name,
+body.device-ui.is-3d-active[data-player-variant="retro"] .card-title,
+body.device-ui.is-3d-active[data-player-variant="retro"] .artist-card-name,
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-setting-info strong {
+    color: #302928;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-setting-info span {
+    color: #7A6460;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-toggle-btn {
+    background: #2B2627;
+    border: 1px solid #181518;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-toggle-btn::after {
+    background: #ECD6CA;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-toggle-btn[aria-checked="true"] {
+    background: #FD67C0;
+    border-color: #C53E90;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-toggle-btn[aria-checked="true"]::after {
+    background: #FFF9F5;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-mode-selector {
+    background: #2B2627;
+    border-color: #181518;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-mode-option {
+    color: #CFC6C7;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-mode-option:hover:not(:disabled) {
+    color: #FFFFFF;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-mode-option[aria-checked="true"] {
+    background: linear-gradient(180deg, #FFE082 0%, #FECF5B 100%);
+    color: #362E2A;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
+}
+
+/* Queue inside Retro Panel */
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-header {
+    background-color: #F2D7CC !important;
+    background-image: linear-gradient(180deg, #F5E0D6 0%, #F2D7CC 100%) !important;
+    background-blend-mode: normal !important;
+    color: #7A6460 !important;
+    border-bottom-color: rgba(147, 125, 122, 0.28) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-item {
+    background: rgba(255, 250, 246, 0.56) !important;
+    border-color: rgba(147, 125, 122, 0.26) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-item:hover {
+    background: rgba(255, 250, 246, 0.86) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-item.active {
+    background: rgba(254, 207, 91, 0.30) !important;
+    border-color: rgba(210, 148, 12, 0.55) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-item-title {
+    color: #302928 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-item-duration,
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-drag-handle,
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-move-btn {
+    color: #7A6460 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-drag-handle:hover,
+body.device-ui.is-3d-active[data-player-variant="retro"] .queue-move-btn:hover:not(:disabled) {
+    color: #302928 !important;
+    background: rgba(48, 41, 40, 0.08) !important;
+}
+
+/* Search Body, Recent Searches & Results in Retro Mode */
+body.device-ui.is-3d-active[data-player-variant="retro"] .search-body {
+    background-color: #F2D7CC !important;
+    background-image: linear-gradient(165deg, #F7E5DC 0%, #F2D7CC 58%, #E6C3B5 100%) !important;
+    background-blend-mode: normal !important;
+    border: 1.5px solid rgba(147, 125, 122, 0.52) !important;
+    box-shadow:
+        0 20px 36px -14px rgba(48, 32, 26, 0.28),
+        0 8px 16px -6px rgba(48, 32, 26, 0.16),
+        inset 0 1.5px 1px rgba(255, 252, 248, 0.88),
+        inset 0 -3px 6px rgba(147, 125, 122, 0.20) !important;
+    color: #302928 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .recent-searches-header,
+body.device-ui.is-3d-active[data-player-variant="retro"] .search-results-status {
+    border-bottom-color: rgba(147, 125, 122, 0.28) !important;
+    color: #7A6460 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .recent-title,
+body.device-ui.is-3d-active[data-player-variant="retro"] .clear-recents-btn {
+    color: #7A6460 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .clear-recents-btn:hover {
+    color: #F03224 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .recent-search-item,
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-results-list .song-item {
+    background: rgba(255, 250, 246, 0.52) !important;
+    border: 1px solid rgba(147, 125, 122, 0.24) !important;
+    color: #302928 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .recent-search-item svg {
+    color: #7A6460 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .recent-search-item:hover,
+body.device-ui.is-3d-active[data-player-variant="retro"] .recent-search-item:focus-visible,
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-results-list .song-item:hover {
+    background: rgba(255, 250, 246, 0.88) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-results-list .song-item.active,
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-results-list .song-item.highlighted {
+    background: rgba(254, 207, 91, 0.32) !important;
+    border-color: rgba(210, 148, 12, 0.55) !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-results-list .song-name {
+    color: #302928 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] #search-results-list .song-duration {
+    color: #7A6460 !important;
+}
+
+body.device-ui.is-3d-active[data-player-variant="retro"] .empty-state,
+body.device-ui.is-3d-active[data-player-variant="retro"] .songs-empty,
+body.device-ui.is-3d-active[data-player-variant="retro"] .search-body p,
+body.device-ui.is-3d-active[data-player-variant="retro"] .device-views .empty-message {
+    color: #7A6460 !important;
 }
