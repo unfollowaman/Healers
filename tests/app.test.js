@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
+import vm from 'node:vm';
 import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
 import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime } from '../js/device-3d.js';
+import { HealersConsole } from '../js/healers-console.js';
 
 test('randomInt - produces integer within [0, maxExclusive)', (t) => {
   assert.strictEqual(randomInt(0), 0);
@@ -2018,18 +2020,877 @@ test('Healers3DPlayer and createHealers3DHost - WebGL/loader failure triggers gr
     assert.strictEqual(player.disposed, true);
     assert.ok(fallbackErr instanceof Error);
 
-    // 2. Host loader failure triggers 2D fallback (removes is-3d-active)
+    // 2. Host loader failure triggers retryable 2D fallback (removes is-3d-active, keeps hasWebGLFailed() === false)
     const host = await createHealers3DHost({
       loadThree: async () => { throw new Error('Three.js CDN unreachable'); }
     });
     assert.strictEqual(host.is3DActive(), false);
-    assert.strictEqual(host.hasWebGLFailed(), true);
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().category, 'dependency_load_failed');
+    assert.strictEqual(host.getFailureInfo().retryable, true);
     assert.strictEqual(activeClasses.has('is-3d-active'), false);
     assert.ok(dispatchedEvents.some((e) => e.type === 'healers:3dmodechange'));
     host.destroy();
+
+    // 3. Confirmed host WebGL unavailability marks hasWebGLFailed() === true and webgl_unavailable
+    const hostWebGL = await createHealers3DHost({
+      loadThree: async () => ({
+        THREE: {
+          Raycaster: class {},
+          Vector2: class {},
+          Plane: class {},
+          Vector3: class {},
+          Spherical: class {}
+        },
+        OrbitControls: class {}
+      })
+    });
+    assert.strictEqual(hostWebGL.is3DActive(), false);
+    assert.strictEqual(hostWebGL.hasWebGLFailed(), true);
+    assert.strictEqual(hostWebGL.getFailureInfo().category, 'webgl_unavailable');
+    assert.strictEqual(hostWebGL.getFailureInfo().retryable, false);
+    hostWebGL.destroy();
   } finally {
     globalThis.document = originalDoc;
     globalThis.window = originalWin;
+  }
+});
+
+test('createHealers3DHost - 3-mode switching (2d / 3d / retro), sync-before-subscribe, HUD/variant attrs, and switchToken race safety', async () => {
+  const originalDoc = globalThis.document;
+  const originalWin = globalThis.window;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalStorage = globalThis.localStorage;
+
+  const activeClasses = new Set();
+  const stageAttrs = new Map();
+  const stageDataset = {};
+  const bodyDataset = {};
+  const hudTitleEl = { textContent: '' };
+  const hudArtistEl = { textContent: '' };
+  const hudPillEl = { attributes: {}, setAttribute(k, v) { this.attributes[k] = v; } };
+  const dispatchedEvents = [];
+  const subListeners = new Set();
+  const callsLog = [];
+  const createdInstances = [];
+  let currentSnap = {
+    track: { id: 't1', fileId: 'f1', title: 'Midnight Tape', artist: 'Healers Trio', duration: 180 },
+    isPlaying: true,
+    isSeeking: false,
+    currentTime: 30,
+    duration: 180,
+    shuffle: false,
+    repeat: 'off',
+    queueOpen: false,
+    volume: 0.7,
+    isMuted: false
+  };
+
+  class MockRetroConsole {
+    constructor({ initialState, callbacks }) {
+      this.kind = 'retro';
+      this.disposed = false;
+      this.initialState = initialState;
+      this.callbacks = callbacks;
+      this.setStateCalls = [];
+      createdInstances.push(this);
+      callsLog.push(`retro:ctor:vol=${initialState.volume}`);
+    }
+    setState(s) {
+      this.setStateCalls.push(s);
+      callsLog.push(`retro:setState:${s.track?.title}`);
+    }
+    resetCamera() {}
+    flipToBackside() {}
+    triggerButtonFeedback() {}
+    destroy() {
+      this.disposed = true;
+      callsLog.push('retro:destroy');
+    }
+  }
+
+  const fakeStorage = {
+    data: { healers_player_mode: '2d' },
+    getItem(k) { return this.data[k] ?? null; },
+    setItem(k, v) { this.data[k] = String(v); }
+  };
+
+  globalThis.localStorage = fakeStorage;
+  globalThis.requestAnimationFrame = (cb) => { cb(); return 1; };
+  globalThis.document = {
+    hidden: false,
+    getElementById: (id) => {
+      if (id === 'canvas-host') return { innerHTML: '', classList: { remove: () => {} } };
+      if (id === 'player-3d-stage') {
+        return {
+          dataset: stageDataset,
+          setAttribute: (k, v) => stageAttrs.set(k, v),
+          removeAttribute: (k) => stageAttrs.delete(k)
+        };
+      }
+      if (id === 'hud-now-playing') return hudPillEl;
+      if (id === 'hud-now-title') return hudTitleEl;
+      if (id === 'hud-now-artist') return hudArtistEl;
+      return null;
+    },
+    body: {
+      dataset: bodyDataset,
+      classList: {
+        add: (c) => activeClasses.add(c),
+        remove: (c) => activeClasses.delete(c),
+        contains: (c) => activeClasses.has(c)
+      }
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+
+  globalThis.window = {
+    location: { search: '' },
+    matchMedia: () => ({ matches: false }),
+    dispatchEvent: (ev) => dispatchedEvents.push(ev),
+    HealersPlayer: {
+      getState: () => currentSnap,
+      subscribe: (fn) => {
+        callsLog.push('bridge:subscribe');
+        subListeners.add(fn);
+        return () => {
+          callsLog.push('bridge:unsubscribe');
+          subListeners.delete(fn);
+        };
+      },
+      actions: playerActions
+    }
+  };
+
+  try {
+    let failRetroLoad = false;
+    let resolveSlowRetro = null;
+    const host = await createHealers3DHost({
+      loadThree: async () => ({ THREE: {}, OrbitControls: class {} }),
+      loadRetroConsole: () => {
+        if (failRetroLoad) return Promise.reject(new Error('Retro bundle offline'));
+        if (resolveSlowRetro) return new Promise((res) => { resolveSlowRetro = res; });
+        return Promise.resolve({ HealersConsole: MockRetroConsole });
+      }
+    });
+
+    // Starts in Basic 2d per stored preference
+    assert.strictEqual(host.getMode(), '2d');
+    assert.strictEqual(host.is3DActive(), false);
+    assert.strictEqual(stageAttrs.has('data-player-variant'), false);
+    assert.strictEqual(hudPillEl.attributes['aria-hidden'], 'true');
+
+    // Switch 2d -> retro: syncFromHost/setState executes BEFORE subscribe, variant="retro", HUD updates
+    const okRetro = await host.setMode('retro');
+    assert.strictEqual(okRetro, true);
+    assert.strictEqual(host.getMode(), 'retro');
+    assert.strictEqual(host.is3DActive(), true);
+    assert.strictEqual(stageAttrs.get('data-player-variant'), 'retro');
+    assert.strictEqual(bodyDataset.playerVariant, 'retro');
+    assert.strictEqual(hudPillEl.attributes['aria-hidden'], 'false');
+    assert.strictEqual(hudTitleEl.textContent, 'Midnight Tape');
+    assert.strictEqual(hudArtistEl.textContent, 'Healers Trio');
+    assert.strictEqual(subListeners.size, 1);
+
+    const retroSetIdx = callsLog.indexOf('retro:setState:Midnight Tape');
+    const retroSubIdx = callsLog.indexOf('bridge:subscribe');
+    assert.ok(retroSetIdx !== -1 && retroSubIdx !== -1 && retroSetIdx < retroSubIdx, 'Must sync state BEFORE subscribing');
+
+    // Subsequent track update flows to Retro HUD & instance setState
+    currentSnap = { ...currentSnap, track: { ...currentSnap.track, title: 'Track Two', artist: 'Analog Duo' } };
+    for (const fn of subListeners) fn(currentSnap);
+    assert.strictEqual(hudTitleEl.textContent, 'Track Two');
+    assert.strictEqual(hudArtistEl.textContent, 'Analog Duo');
+
+    // Race protection: start async switch to retro while immediately overriding with 2d -> stale switch aborts cleanly
+    await host.setMode('2d');
+    assert.strictEqual(host.getMode(), '2d');
+    assert.strictEqual(subListeners.size, 0);
+    assert.strictEqual(stageAttrs.has('data-player-variant'), false);
+
+    resolveSlowRetro = () => {};
+    const slowHostPromise = host.setMode('retro');
+    const fast2DResult = await host.setMode('2d');
+    resolveSlowRetro({ HealersConsole: MockRetroConsole });
+    const slowRetroResult = await slowHostPromise;
+    assert.strictEqual(fast2DResult, true);
+    assert.strictEqual(slowRetroResult, false);
+    assert.strictEqual(host.getMode(), '2d');
+    assert.strictEqual(host.getInstance(), null);
+    assert.strictEqual(subListeners.size, 0);
+    resolveSlowRetro = null;
+
+    // Non-WebGL load failure preserves active state without marking webglFailed
+    await host.setMode('retro');
+    await host.setMode('2d');
+    failRetroLoad = true;
+    const failedLoad = await host.setMode('retro');
+    assert.strictEqual(failedLoad, false);
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().category, 'retro_load_failed');
+    assert.strictEqual(host.getFailureInfo().retryable, true);
+
+    host.destroy();
+    assert.strictEqual(subListeners.size, 0);
+    assert.strictEqual(createdInstances.every((i) => i.disposed), true);
+  } finally {
+    globalThis.document = originalDoc;
+    globalThis.window = originalWin;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.localStorage = originalStorage;
+  }
+});
+
+test('Step 4.1 Audit — 3-mode matrix, rollback on init failure, WebGL context loss, cleanup, and sync-before-subscribe with real Black + Retro engines', async () => {
+  const originalDoc = globalThis.document;
+  const originalWin = globalThis.window;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCaf = globalThis.cancelAnimationFrame;
+  const originalRo = globalThis.ResizeObserver;
+  const originalStorage = globalThis.localStorage;
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const winListeners = {};
+  const docListeners = {};
+  const hudListeners = new Map();
+  const activeClasses = new Set();
+  const stageAttrs = new Map();
+  const stageDataset = {};
+  const bodyDataset = {};
+  const rafQueue = [];
+  const subListeners = new Set();
+  let nextRafId = 1;
+
+  const tracker = {
+    createdRenderers: 0,
+    disposedRenderers: 0,
+    forcedContextLosses: 0,
+    disposedGeos: 0,
+    disposedMats: 0,
+    disposedTexs: 0,
+    disposedRTs: 0,
+    activeRoCount: 0,
+    liveRenderers: new Set()
+  };
+
+  const hudTitleEl = { textContent: '' };
+  const hudArtistEl = { textContent: '' };
+  const hudPillEl = { attributes: {}, setAttribute(k, v) { this.attributes[k] = v; } };
+  const panelEl = { classList: { contains: (c) => panelEl._classes.has(c) }, _classes: new Set(['is-open']) };
+  const queueEl = { scrollTop: 0, scrollHeight: 400, clientHeight: 100, classList: { contains: (c) => queueEl._classes.has(c) }, _classes: new Set(['hidden']) };
+  const songsListEl = { scrollTop: 0, scrollHeight: 500, clientHeight: 120 };
+  const songsOverlayEl = {
+    scrollTop: 0,
+    scrollHeight: 120,
+    clientHeight: 120,
+    classList: { contains: (c) => songsOverlayEl._classes.has(c) },
+    _classes: new Set(),
+    querySelector: (sel) => (sel === '.songs-list-container' ? songsListEl : null)
+  };
+  const tabSongsEl = { getAttribute: (k) => (k === 'aria-selected' ? 'true' : null) };
+  const makeHudBtn = (id) => ({
+    id,
+    addEventListener: (t, fn) => {
+      if (!hudListeners.has(id)) hudListeners.set(id, []);
+      if (t === 'click') hudListeners.get(id).push(fn);
+    },
+    removeEventListener: (t, fn) => {
+      if (t === 'click' && hudListeners.has(id)) {
+        hudListeners.set(id, hudListeners.get(id).filter((f) => f !== fn));
+      }
+    }
+  });
+  const btnReset = makeHudBtn('btn-reset-view');
+  const btnFlip = makeHudBtn('btn-inspect-back');
+  const btnZoomIn = makeHudBtn('btn-zoom-in');
+  const btnZoomOut = makeHudBtn('btn-zoom-out');
+
+  const hostEl = {
+    clientWidth: 960,
+    clientHeight: 720,
+    innerHTML: '',
+    dataset: {},
+    children: [],
+    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+    appendChild: (c) => { hostEl.children.push(c); c.parentNode = hostEl; },
+    removeChild: (c) => {
+      const idx = hostEl.children.indexOf(c);
+      if (idx !== -1) hostEl.children.splice(idx, 1);
+      c.parentNode = null;
+    }
+  };
+
+  const makeMock2DCtx = () => ({
+    clearRect: () => {}, fillRect: () => {}, fillText: () => {},
+    measureText: (txt) => ({ width: (txt?.length || 1) * 10 }),
+    getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: () => {},
+    createRadialGradient: () => ({ addColorStop: () => {} }),
+    createLinearGradient: () => ({ addColorStop: () => {} }),
+    beginPath: () => {}, moveTo: () => {}, lineTo: () => {}, quadraticCurveTo: () => {},
+    bezierCurveTo: () => {}, arc: () => {}, closePath: () => {}, fill: () => {}, stroke: () => {},
+    save: () => {}, restore: () => {}, translate: () => {}, scale: () => {}
+  });
+
+  const makeMockCanvas = (w = 480, h = 300) => ({
+    width: w,
+    height: h,
+    style: {},
+    getContext: (kind) => (kind === 'webgl2' || kind === 'webgl' ? {} : makeMock2DCtx())
+  });
+
+  class Vec2 { constructor(x = 0, y = 0) { this.x = x; this.y = y; } set(x, y) { this.x = x; this.y = y; return this; } distanceTo(v) { return Math.hypot(this.x - v.x, this.y - v.y); } }
+  class Vec3 {
+    constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+    set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+    copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+    clone() { return new Vec3(this.x, this.y, this.z); }
+    add() { return this; }
+    sub() { return this; }
+    addScaledVector() { return this; }
+    dot() { return 0; }
+    crossVectors() { return this; }
+    length() { return 1; }
+    lengthSq() { return 1; }
+    setLength() { return this; }
+    normalize() { return this; }
+    lerp() { return this; }
+    setFromSpherical() { return this; }
+    applyQuaternion() { return this; }
+    applyMatrix4() { return this; }
+    transformDirection() { return this; }
+    project() { return this; }
+  }
+  class Spherical {
+    constructor() { this.radius = 1; this.phi = 1; this.theta = 0; }
+    setFromVector3() { return this; }
+    set(r, p, t) { this.radius = r; this.phi = p; this.theta = t; return this; }
+  }
+  class Plane { setFromNormalAndCoplanarPoint() { return this; } }
+  class Box3 { setFromObject() { return this; } expandByScalar() { return this; } }
+  class Color { constructor(v = 0) { this.v = v; } setHex(v) { this.v = v; return this; } multiplyScalar() { return this; } }
+  class Object3D {
+    constructor() {
+      this.position = new Vec3();
+      this.rotation = { x: 0, y: 0, z: 0, set: () => {} };
+      this.scale = new Vec3(1, 1, 1);
+      this.quaternion = {};
+      this.userData = {};
+      this.visible = true;
+      this.matrixWorld = {};
+      this.children = [];
+    }
+    add(...items) { this.children.push(...items); }
+    updateMatrixWorld() {}
+    getWorldPosition(t = new Vec3()) { return t.copy(this.position); }
+    worldToLocal(v) { return v; }
+  }
+  class Geometry {
+    constructor() {
+      this.attributes = {
+        position: { count: 4, getX: () => 0, getY: () => 0, setZ: () => {} }
+      };
+    }
+    setAttribute() {}
+    setIndex() {}
+    computeVertexNormals() {}
+    rotateX() { return this; }
+    rotateY() { return this; }
+    rotateZ() { return this; }
+    translate() { return this; }
+    dispose() { tracker.disposedGeos++; }
+  }
+  class Material {
+    constructor(p = {}) {
+      Object.assign(this, p);
+      this.color = this.color || new Color();
+    }
+    clone() { return new Material({ ...this, color: new Color() }); }
+    dispose() { tracker.disposedMats++; }
+  }
+  class CanvasTexture {
+    constructor(canvas) { this.image = canvas; this.repeat = { x: 1, y: 1, set: () => {} }; }
+    dispose() { tracker.disposedTexs++; }
+  }
+  class Light {
+    constructor() {
+      this.position = new Vec3();
+      this.shadow = {
+        mapSize: new Vec2(512, 512),
+        map: null,
+        needsUpdate: false,
+        camera: { near: 0, far: 10, left: -1, right: 1, top: 1, bottom: -1 },
+        bias: 0,
+        normalBias: 0
+      };
+    }
+  }
+  class MockRenderer {
+    constructor() {
+      tracker.createdRenderers++;
+      tracker.liveRenderers.add(this);
+      this.shadowMap = { enabled: false, type: null };
+      this._gl = { isContextLost: () => false };
+      this.domElement = {
+        style: {},
+        parentNode: null,
+        _listeners: {},
+        _captures: new Set(),
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 720 }),
+        addEventListener: (t, fn) => { this.domElement._listeners[t] = this.domElement._listeners[t] || []; this.domElement._listeners[t].push(fn); },
+        removeEventListener: (t, fn) => { if (this.domElement._listeners[t]) this.domElement._listeners[t] = this.domElement._listeners[t].filter((f) => f !== fn); },
+        setPointerCapture: (id) => { this.domElement._captures.add(id); },
+        hasPointerCapture: (id) => this.domElement._captures.has(id),
+        releasePointerCapture: (id) => { this.domElement._captures.delete(id); },
+        dispatchEvent: (ev) => { for (const fn of (this.domElement._listeners[ev.type] || []).slice()) fn(ev); }
+      };
+    }
+    getContext() { return this._gl; }
+    setPixelRatio() {}
+    setSize() {}
+    forceContextLoss() {
+      tracker.forcedContextLosses++;
+      if (this._gl) this._gl.isContextLost = () => true;
+    }
+    render() {}
+    dispose() {
+      tracker.disposedRenderers++;
+      tracker.liveRenderers.delete(this);
+    }
+  }
+  class MockOrbitControls {
+    constructor(camera, dom) { this.camera = camera; this.domElement = dom; this.target = new Vec3(); }
+    update() {}
+    dispose() {}
+  }
+
+  let failBlackCtor = false;
+  let mutateSnapDuringCtor = false;
+  const makeMockTHREE = () => ({
+    SRGBColorSpace: 'srgb',
+    NoColorSpace: 'NoColorSpace',
+    ACESFilmicToneMapping: 4,
+    PCFSoftShadowMap: 2,
+    RepeatWrapping: 1000,
+    LinearFilter: 1006,
+    EquirectangularReflectionMapping: 303,
+    DoubleSide: 2,
+    TOUCH: { ROTATE: 0, DOLLY_ROTATE: 3 },
+    MathUtils: {
+      degToRad: (d) => (d * Math.PI) / 180,
+      lerp: (a, b, t) => a + (b - a) * t
+    },
+    Vector2: Vec2,
+    Vector3: Vec3,
+    Spherical,
+    Plane,
+    Box3,
+    Color,
+    Scene: class extends Object3D {},
+    Group: class extends Object3D {},
+    PerspectiveCamera: class extends Object3D {
+      constructor() { super(); }
+      updateProjectionMatrix() {}
+      lookAt() {}
+    },
+    WebGLRenderer: MockRenderer,
+    PMREMGenerator: class {
+      compileEquirectangularShader() {}
+      fromEquirectangular() {
+        if (failRetroMaterial) {
+          throw new Error('Retro PMREM environment failed');
+        }
+        return { texture: { id: 'env-rt' }, dispose: () => { tracker.disposedRTs++; } };
+      }
+      fromScene() {
+        if (failBlackCtor) {
+          throw new Error('Black PMREM shader failure');
+        }
+        if (mutateSnapDuringCtor) {
+          currentSnap = { ...currentSnap, track: { ...currentSnap.track, title: 'Updated Mid-Init Track', artist: 'Sync Guard' } };
+        }
+        return { texture: { id: 'black-rt' }, dispose: () => { tracker.disposedRTs++; } };
+      }
+      dispose() {}
+    },
+    HemisphereLight: Light,
+    DirectionalLight: Light,
+    PointLight: Light,
+    SpotLight: Light,
+    Shape: class { constructor() { this.holes = []; } moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} absarc() {} closePath() {} },
+    Path: class { moveTo() {} absarc() {} lineTo() {} closePath() {} },
+    CatmullRomCurve3: class {},
+    ExtrudeGeometry: Geometry,
+    LatheGeometry: Geometry,
+    CylinderGeometry: Geometry,
+    CapsuleGeometry: Geometry,
+    TorusGeometry: Geometry,
+    PlaneGeometry: Geometry,
+    BoxGeometry: Geometry,
+    ShapeGeometry: Geometry,
+    TubeGeometry: Geometry,
+    BufferGeometry: Geometry,
+    BufferAttribute: class {},
+    Float32BufferAttribute: class {},
+    MeshBasicMaterial: Material,
+    MeshStandardMaterial: Material,
+    MeshPhysicalMaterial: Material,
+    Mesh: class extends Object3D { constructor(g, m) { super(); this.geometry = g; this.material = m; } },
+    CanvasTexture,
+    Raycaster: class {
+      constructor() { this.ray = { direction: new Vec3(0, 0, -1), intersectPlane: () => false, intersectsBox: () => false }; }
+      setFromCamera() {}
+      intersectObjects() { return []; }
+      intersectObject() { return []; }
+    }
+  });
+
+  let failRetroMaterial = false;
+  let currentSnap = {
+    track: { id: 't1', fileId: 'f1', title: 'Initial Song', artist: 'Healers Collective', duration: 210 },
+    isPlaying: true,
+    isSeeking: false,
+    currentTime: 45,
+    duration: 210,
+    shuffle: true,
+    repeat: 'all',
+    queueOpen: false,
+    volume: 0.62,
+    isMuted: false
+  };
+
+  const actionLog = [];
+  let fakeClosedQueue = false;
+  const fakeStorage = {
+    data: { healers_player_mode: '2d' },
+    getItem(k) { return this.data[k] ?? null; },
+    setItem(k, v) { this.data[k] = String(v); }
+  };
+
+  globalThis.localStorage = fakeStorage;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.push({ id, cb });
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    const idx = rafQueue.findIndex((item) => item.id === id);
+    if (idx !== -1) rafQueue.splice(idx, 1);
+  };
+  globalThis.ResizeObserver = class {
+    constructor() { tracker.activeRoCount++; this.disconnected = false; }
+    observe() {}
+    disconnect() { if (!this.disconnected) { this.disconnected = true; tracker.activeRoCount--; } }
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: { userAgent: 'Mozilla/5.0 (Windows NT 10.0)', maxTouchPoints: 0 }
+  });
+  globalThis.document = {
+    hidden: false,
+    createElement: (tag) => (tag === 'canvas' ? makeMockCanvas(480, 300) : {}),
+    getElementById: (id) => {
+      if (id === 'canvas-host') return hostEl;
+      if (id === 'crt-screen') return makeMockCanvas(480, 300);
+      if (id === 'player-3d-stage') {
+        return {
+          dataset: stageDataset,
+          setAttribute: (k, v) => stageAttrs.set(k, v),
+          removeAttribute: (k) => stageAttrs.delete(k)
+        };
+      }
+      if (id === 'hud-now-playing') return hudPillEl;
+      if (id === 'hud-now-title') return hudTitleEl;
+      if (id === 'hud-now-artist') return hudArtistEl;
+      if (id === 'btn-reset-view') return btnReset;
+      if (id === 'btn-inspect-back') return btnFlip;
+      if (id === 'btn-zoom-in') return btnZoomIn;
+      if (id === 'btn-zoom-out') return btnZoomOut;
+      if (id === 'device-panel') return panelEl;
+      if (id === 'queue-container') return queueEl;
+      if (id === 'songs-overlay') return songsOverlayEl;
+      if (id === 'tab-songs') return tabSongsEl;
+      return null;
+    },
+    querySelector: (sel) => (sel === '.songs-list-container' ? songsListEl : null),
+    body: {
+      dataset: bodyDataset,
+      classList: {
+        add: (c) => activeClasses.add(c),
+        remove: (c) => activeClasses.delete(c),
+        contains: (c) => activeClasses.has(c)
+      }
+    },
+    addEventListener: (t, fn) => { docListeners[t] = docListeners[t] || []; docListeners[t].push(fn); },
+    removeEventListener: (t, fn) => { if (docListeners[t]) docListeners[t] = docListeners[t].filter((f) => f !== fn); }
+  };
+
+  globalThis.window = {
+    innerWidth: 960,
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    location: { search: '' },
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    addEventListener: (t, fn) => { winListeners[t] = winListeners[t] || []; winListeners[t].push(fn); },
+    removeEventListener: (t, fn) => { if (winListeners[t]) winListeners[t] = winListeners[t].filter((f) => f !== fn); },
+    dispatchEvent: () => {},
+    HealersDeviceMenu: {
+      openTab: (tab) => {
+        actionLog.push(`openTab:${tab}`);
+        return { ok: true, closedQueue: fakeClosedQueue };
+      }
+    },
+    HealersPlayer: {
+      getState: () => currentSnap,
+      subscribe: (fn) => { subListeners.add(fn); return () => subListeners.delete(fn); },
+      actions: {
+        playPrev: () => actionLog.push('playPrev'),
+        togglePlayPause: () => actionLog.push('togglePlayPause'),
+        playNext: () => actionLog.push('playNext'),
+        toggleShuffle: () => actionLog.push('toggleShuffle'),
+        cycleRepeatMode: () => actionLog.push('cycleRepeatMode'),
+        toggleQueue: () => actionLog.push('toggleQueue'),
+        setVolume: (v) => actionLog.push(`setVolume:${v}`),
+        setSeekingPreview: (b, s) => actionLog.push(`seekPreview:${b}:${s ?? ''}`),
+        seekToSeconds: (s) => actionLog.push(`seekCommit:${s}`),
+        toggleMute: () => actionLog.push('toggleMute'),
+        playClickSound: () => actionLog.push('playClickSound')
+      }
+    }
+  };
+
+  try {
+    let failThreeLoad = false;
+    let failRetroLoad = false;
+    let deferThree = false;
+    let deferRetro = false;
+    const pendingThree = [];
+    const pendingRetro = [];
+
+    const host = await createHealers3DHost({
+      loadThree: () => {
+        if (failThreeLoad) return Promise.reject(new Error('CDN timeout'));
+        if (deferThree) return new Promise((res) => { pendingThree.push(res); });
+        return Promise.resolve({ THREE: makeMockTHREE(), OrbitControls: MockOrbitControls });
+      },
+      loadRetroConsole: () => {
+        if (failRetroLoad) return Promise.reject(new Error('Retro chunk failed'));
+        if (deferRetro) return new Promise((res) => { pendingRetro.push(res); });
+        return Promise.resolve({ HealersConsole });
+      }
+    });
+
+    const settle = async (promise) => {
+      let settled = false;
+      promise.finally(() => { settled = true; });
+      for (let i = 0; i < 10 && !settled; i++) {
+        await new Promise((r) => setImmediate(r));
+        if (!settled && rafQueue.length > 0) {
+          const batch = rafQueue.splice(0, rafQueue.length);
+          for (const item of batch) item.cb(24);
+        }
+      }
+      return promise;
+    };
+
+    const assertHostInvariants = (expectedMode) => {
+      assert.strictEqual(host.getMode(), expectedMode);
+      if (expectedMode === '2d') {
+        assert.strictEqual(host.is3DActive(), false);
+        assert.strictEqual(tracker.liveRenderers.size, 0);
+        assert.strictEqual(rafQueue.length, 0);
+        assert.strictEqual(subListeners.size, 0);
+        assert.strictEqual(stageAttrs.has('data-player-variant'), false);
+        assert.strictEqual(bodyDataset.playerVariant, undefined);
+        assert.strictEqual(hudPillEl.attributes['aria-hidden'], 'true');
+      } else {
+        const variant = expectedMode === 'retro' ? 'retro' : 'black';
+        assert.strictEqual(host.is3DActive(), true);
+        assert.strictEqual(tracker.liveRenderers.size, 1, `Mode ${expectedMode} must have exactly 1 live renderer`);
+        assert.strictEqual(rafQueue.length, 1, `Mode ${expectedMode} must have exactly 1 active RAF loop`);
+        assert.strictEqual(subListeners.size, 1, `Mode ${expectedMode} must have exactly 1 active state subscription`);
+        assert.strictEqual(stageAttrs.get('data-player-variant'), variant);
+        assert.strictEqual(bodyDataset.playerVariant, variant);
+        assert.strictEqual(hudPillEl.attributes['aria-hidden'], expectedMode === 'retro' ? 'false' : 'true');
+      }
+    };
+
+    // 1. Complete Mode-Switch Matrix
+    assertHostInvariants('2d');
+    await settle(host.setMode('3d'));     assertHostInvariants('3d');     // Basic -> Black
+    await settle(host.setMode('2d'));     assertHostInvariants('2d');     // Black -> Basic
+    await settle(host.setMode('retro'));  assertHostInvariants('retro');  // Basic -> Retro
+    await settle(host.setMode('2d'));     assertHostInvariants('2d');     // Retro -> Basic
+    await settle(host.setMode('3d'));     assertHostInvariants('3d');
+    const blackInst = host.getInstance();
+    await settle(host.setMode('retro'));  assertHostInvariants('retro');  // Black -> Retro
+    const retroInst = host.getInstance();
+    assert.strictEqual(blackInst.disposed, true);
+    // Stale callback from disposed Black instance must be ignored
+    blackInst.callbacks.onPlayPause();
+    assert.strictEqual(actionLog.includes('togglePlayPause'), false);
+
+    await settle(host.setMode('3d'));     assertHostInvariants('3d');     // Retro -> Black
+    assert.strictEqual(retroInst.disposed, true);
+    // Stale callback from disposed Retro instance must be ignored
+    retroInst.callbacks.onPlayPause();
+    retroInst.callbacks.onOpenPlaylists();
+    assert.strictEqual(actionLog.includes('togglePlayPause'), false);
+
+    // Full chain Black -> Retro -> Basic -> Black
+    await settle(host.setMode('retro'));  assertHostInvariants('retro');
+    await settle(host.setMode('2d'));     assertHostInvariants('2d');
+    await settle(host.setMode('3d'));     assertHostInvariants('3d');
+
+    // Rapid overlapping switches across all 3 modes (Black -> Retro -> Basic, Retro -> Black -> Retro)
+    deferRetro = true;
+    const pRetroSlow = host.setMode('retro');
+    const pBasicWin = host.setMode('2d');
+    const resBasic = await settle(pBasicWin);
+    deferRetro = false;
+    while (pendingRetro.length) pendingRetro.shift()({ HealersConsole });
+    const resSlowRetro = await settle(pRetroSlow);
+    assert.strictEqual(resBasic, true);
+    assert.strictEqual(resSlowRetro, false);
+    assertHostInvariants('2d');
+
+    deferThree = true;
+    const pBlackSlow = host.setMode('3d');
+    const pRetroWin = host.setMode('retro');
+    deferThree = false;
+    // Resolve winner second, loser first (reverse & forward covered)
+    const resolveBlackSlow = pendingThree.shift();
+    const resolveRetroWin = pendingThree.shift();
+    resolveRetroWin({ THREE: makeMockTHREE(), OrbitControls: MockOrbitControls });
+    resolveBlackSlow({ THREE: makeMockTHREE(), OrbitControls: MockOrbitControls });
+    assert.strictEqual(await settle(pBlackSlow), false);
+    assert.strictEqual(await settle(pRetroWin), true);
+    assertHostInvariants('retro');
+
+    // 2. Retro state sync, mid-init state capture, scroll priority & side button click sound guards
+    assert.strictEqual(hudTitleEl.textContent, 'Initial Song');
+    assert.strictEqual(hudArtistEl.textContent, 'Healers Collective');
+    assert.strictEqual(host.getInstance().state.shuffle, true);
+    assert.strictEqual(host.getInstance().state.repeat, 'all');
+    assert.strictEqual(host.getInstance().state.volume, 0.62);
+
+    // onListScroll prioritizes Queue when visible, else Songs
+    queueEl._classes.delete('hidden');
+    host.getInstance().callbacks.onListScroll(120);
+    assert.strictEqual(queueEl.scrollTop, 120);
+    assert.strictEqual(songsListEl.scrollTop, 0);
+    queueEl._classes.add('hidden');
+    host.getInstance().callbacks.onListScroll(90);
+    assert.strictEqual(songsListEl.scrollTop, 90);
+
+    // Side button click sound guard
+    fakeClosedQueue = false;
+    host.getInstance().callbacks.onOpenPlaylists();
+    fakeClosedQueue = true;
+    host.getInstance().callbacks.onOpenArtists();
+    assert.deepStrictEqual(actionLog.slice(-3), ['openTab:playlists', 'playClickSound', 'openTab:artists']);
+
+    // Verify mid-init state mutation captured atomically before subscribe
+    mutateSnapDuringCtor = true;
+    await settle(host.setMode('3d'));
+    assertHostInvariants('3d');
+    assert.strictEqual(host.getInstance().state.track.title, 'Updated Mid-Init Track');
+    mutateSnapDuringCtor = false;
+
+    // 3. Failure Safety & Safe Rollback
+    // 3a. Retro load failure while Black active -> Black preserved untouched
+    const activeBlack = host.getInstance();
+    failRetroLoad = true;
+    assert.strictEqual(await settle(host.setMode('retro')), false);
+    assert.strictEqual(host.getInstance(), activeBlack);
+    assert.strictEqual(activeBlack.disposed, false);
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().category, 'retro_load_failed');
+    failRetroLoad = false;
+
+    // 3b. Retro constructor throws while Black active -> rolls back to healthy Black (3d)
+    failRetroMaterial = true;
+    assert.strictEqual(await settle(host.setMode('retro')), false);
+    assertHostInvariants('3d');
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().category, 'component_init_failed');
+    failRetroMaterial = false;
+
+    // 3c. Black initialization fails while Retro active -> rolls back to healthy Retro
+    await settle(host.setMode('retro'));
+    assertHostInvariants('retro');
+    failBlackCtor = true;
+    assert.strictEqual(await settle(host.setMode('3d')), false);
+    assertHostInvariants('retro');
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().category, 'component_init_failed');
+    failBlackCtor = false;
+
+    // 3d. Three dependency load failure while Retro active -> preserves active Retro untouched
+    failThreeLoad = true;
+    assert.strictEqual(await settle(host.setMode('3d')), false);
+    assertHostInvariants('retro');
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().category, 'dependency_load_failed');
+    failThreeLoad = false;
+
+    // 3e. Non-WebGL constructor error from 2d stays retryable and recovers cleanly
+    await settle(host.setMode('2d'));
+    failRetroMaterial = true;
+    assert.strictEqual(await settle(host.setMode('retro')), false);
+    assertHostInvariants('2d');
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().retryable, true);
+    failRetroMaterial = false;
+    assert.strictEqual(await settle(host.setMode('retro')), true);
+    assertHostInvariants('retro');
+
+    // 4. WebGL Context Loss on Active Retro -> skips forceContextLoss when already lost, disposes cleanly, marks webglFailed
+    const retroDom = host.getInstance().renderer.domElement;
+    host.getInstance().renderer._gl.isContextLost = () => true;
+    const forcedBeforeLost = tracker.forcedContextLosses;
+    retroDom.dispatchEvent({ type: 'webglcontextlost', preventDefault: () => {} });
+    assertHostInvariants('2d');
+    assert.strictEqual(tracker.forcedContextLosses, forcedBeforeLost);
+    assert.strictEqual(host.hasWebGLFailed(), true);
+    assert.strictEqual(host.getFailureInfo().category, 'webgl_unavailable');
+    assert.strictEqual(await settle(host.setMode('retro')), false);
+    assert.strictEqual(await settle(host.setMode('3d')), false);
+
+    // 4b. WebGL Context Loss on Active Black on a fresh host -> marks webglFailed and cleans up cleanly
+    host.destroy();
+    const hostBlackLoss = await createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeMockTHREE(), OrbitControls: MockOrbitControls }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole })
+    });
+    assert.strictEqual(await settle(hostBlackLoss.setMode('3d')), true);
+    const blackDom = hostBlackLoss.getInstance().renderer.domElement;
+    blackDom.dispatchEvent({ type: 'webglcontextlost', preventDefault: () => {} });
+    assert.strictEqual(hostBlackLoss.getMode(), '2d');
+    assert.strictEqual(hostBlackLoss.hasWebGLFailed(), true);
+    assert.strictEqual(hostBlackLoss.getFailureInfo().category, 'webgl_unavailable');
+    assert.strictEqual(await settle(hostBlackLoss.setMode('retro')), false);
+    hostBlackLoss.destroy();
+
+    // Destroying host removes all listeners and renderers completely
+    assert.strictEqual(tracker.disposedRenderers, tracker.createdRenderers);
+    assert.strictEqual(tracker.liveRenderers.size, 0);
+    assert.strictEqual(tracker.activeRoCount, 0);
+    assert.strictEqual((docListeners.keydown || []).length, 0);
+    assert.strictEqual((docListeners.visibilitychange || []).length, 0);
+    assert.strictEqual((winListeners.resize || []).length, 0);
+    assert.strictEqual(hudListeners.get('btn-reset-view').length, 0);
+  } finally {
+    globalThis.document = originalDoc;
+    globalThis.window = originalWin;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCaf;
+    globalThis.ResizeObserver = originalRo;
+    globalThis.localStorage = originalStorage;
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc);
   }
 });
 
@@ -2355,5 +3216,576 @@ test('Healers3DPlayer - mobile rotation responsiveness, frame-rate-independent d
     globalThis.window = originalWin;
     globalThis.requestAnimationFrame = originalRaf;
     globalThis.cancelAnimationFrame = originalCaf;
+  }
+});
+
+test('Step 5 Integration — startup modes, persistence, real Settings/DeviceMenu wiring, audio continuity, and failure/retry isolation', async () => {
+  const originalDoc = globalThis.document;
+  const originalWin = globalThis.window;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCaf = globalThis.cancelAnimationFrame;
+  const originalRo = globalThis.ResizeObserver;
+  const originalStorage = globalThis.localStorage;
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const prevState = {
+    songs: state.songs,
+    currentIndex: state.currentIndex,
+    isShuffle: state.isShuffle,
+    repeatMode: state.repeatMode,
+    isSeeking: state.isSeeking,
+    isQueueOpen: state.isQueueOpen,
+    volume: state.volume,
+    isMuted: state.isMuted
+  };
+  const prevEls = {
+    audio: elements.audio,
+    progressBar: elements.progressBar,
+    currentTime: elements.currentTime,
+    totalTime: elements.totalTime,
+    shuffleButton: elements.shuffleButton,
+    repeatButton: elements.repeatButton,
+    repeatLabel: elements.repeatLabel,
+    volumeBar: elements.volumeBar,
+    muteButton: elements.muteButton,
+    volumeIcon: elements.volumeIcon,
+    topVolumeContainer: elements.topVolumeContainer,
+    nowTitle: elements.nowTitle,
+    nowArtist: elements.nowArtist
+  };
+
+  let clickSoundStarts = 0;
+  class MockAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; }
+    createBuffer(_c, l) { return { getChannelData: () => new Float32Array(l) }; }
+    createBufferSource() { return { buffer: null, connect: () => {}, start: () => {}, stop: () => {} }; }
+    createBiquadFilter() { return { type: '', frequency: { setValueAtTime: () => {} }, Q: { setValueAtTime: () => {} }, connect: () => {} }; }
+    createGain() { return { gain: { setValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} }, connect: () => {} }; }
+    createOscillator() { return { type: '', frequency: { setValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} }, connect: () => {}, start: () => { clickSoundStarts++; }, stop: () => {} }; }
+  }
+
+  const fakeAudio = {
+    src: '/api/stream?file_id=file_s1',
+    paused: false,
+    ended: false,
+    currentTime: 42.5,
+    duration: 240,
+    volume: 0.75,
+    muted: false
+  };
+
+  elements.audio = fakeAudio;
+  elements.progressBar = { value: '17.7', style: { background: '' }, setAttribute: () => {} };
+  elements.currentTime = { textContent: '0:42' };
+  elements.totalTime = { textContent: '4:00' };
+  elements.shuffleButton = { classList: { toggle: () => {} }, setAttribute: () => {} };
+  elements.repeatButton = { classList: { toggle: () => {} }, setAttribute: () => {} };
+  elements.repeatLabel = { textContent: 'Off' };
+  elements.volumeBar = { value: '0.75', style: { setProperty: () => {} }, setAttribute: () => {} };
+  elements.muteButton = { setAttribute: () => {} };
+  elements.volumeIcon = { innerHTML: '' };
+  elements.topVolumeContainer = { classList: { toggle: () => {} } };
+  elements.nowTitle = { textContent: 'Studio Tape A' };
+  elements.nowArtist = { textContent: 'Healers Band' };
+
+  state.songs = [
+    { file_id: 'file_s1', file_unique_id: 'uid_s1', title: 'Studio Tape A', performer: 'Healers Band', duration: 240 },
+    { file_id: 'file_s2', file_unique_id: 'uid_s2', title: 'Velvet Echo', performer: 'Healers Band', duration: 195 }
+  ];
+  state.currentIndex = 0;
+  state.isShuffle = false;
+  state.repeatMode = 'off';
+  state.isSeeking = false;
+  state.isQueueOpen = false;
+  state.volume = 0.75;
+  state.isMuted = false;
+
+  const winListeners = {};
+  const docListeners = {};
+  const activeClasses = new Set();
+  const stageAttrs = new Map();
+  const stageDataset = {};
+  const bodyDataset = {};
+  const rafQueue = [];
+  let nextRafId = 1;
+
+  const makeDomEl = (tag = 'div', id = '', classNames = []) => {
+    const classes = new Set(classNames);
+    const attrs = new Map();
+    const listeners = {};
+    const children = [];
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      nodeType: 1,
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      scrollTop: 0,
+      scrollHeight: 400,
+      clientHeight: 120,
+      offsetHeight: 600,
+      dataset: {},
+      children,
+      style: { setProperty: () => {} },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get className() { return Array.from(classes).join(' '); },
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => {
+          if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); }
+          else if (f) classes.add(c);
+          else classes.delete(c);
+        },
+        contains: (c) => classes.has(c)
+      },
+      appendChild: (child) => { child.parentElement = el; children.push(child); return child; },
+      removeChild: (child) => { const idx = children.indexOf(child); if (idx !== -1) children.splice(idx, 1); child.parentElement = null; },
+      addEventListener: (t, fn) => { listeners[t] = listeners[t] || []; listeners[t].push(fn); },
+      removeEventListener: (t, fn) => { if (listeners[t]) listeners[t] = listeners[t].filter((f) => f !== fn); },
+      focus: () => {},
+      click: () => { for (const fn of (listeners.click || []).slice()) fn({ target: el, preventDefault: () => {}, stopPropagation: () => {} }); },
+      querySelector: (sel) => {
+        if (sel === '.nav-menu-btn' || sel === 'button') return children.find((c) => c.classList.contains('nav-menu-btn')) || null;
+        if (sel === '.songs-list-container') return songsListEl;
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        const res = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (sel === '[data-player-mode]' && c.getAttribute('data-player-mode')) res.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return res;
+      },
+      closest: (sel) => {
+        let cur = el;
+        while (cur) {
+          if (sel.includes('#' + cur.id)) return cur;
+          for (const c of cur.className.split(/\s+/)) if (c && sel.includes('.' + c)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+    };
+    return el;
+  };
+
+  const panelEl = makeDomEl('aside', 'device-panel', ['device-panel']);
+  const hamburgerBtn = makeDomEl('button', 'hamburger-button', ['hamburger-btn']);
+  const playerContainer = makeDomEl('div', 'player-container', ['player-container']);
+  const playerPill = makeDomEl('div', 'player-pill', ['device-body', 'player-pill']);
+  const deviceViews = makeDomEl('div', 'device-views');
+  const settingsView = makeDomEl('div', 'device-settings-view');
+  settingsView.hidden = true;
+  const refreshBtn = makeDomEl('button', 'refresh-songs-btn');
+  const songsOverlayEl = makeDomEl('div', 'songs-overlay', ['songs-overlay', 'hidden']);
+  const songsListEl = makeDomEl('div', '', ['songs-list-container']);
+  const playlistOverlayEl = makeDomEl('div', 'playlist-overlay', ['playlist-overlay', 'hidden']);
+  const artistsOverlayEl = makeDomEl('div', 'artists-overlay', ['artists-overlay', 'hidden']);
+  const songsBackBtn = makeDomEl('button', 'songs-back-button');
+  const playlistsBackBtn = makeDomEl('button', 'playlists-back-btn');
+  const artistsBackBtn = makeDomEl('button', 'artists-back-btn');
+  const queueEl = makeDomEl('div', 'queue-container', ['queue-container', 'hidden']);
+  const queueBtn = makeDomEl('button', 'queue-button');
+  const canvasHost = makeDomEl('div', 'canvas-host');
+  canvasHost.clientWidth = 1024;
+  canvasHost.clientHeight = 768;
+  const stageEl = {
+    dataset: stageDataset,
+    setAttribute: (k, v) => stageAttrs.set(k, v),
+    removeAttribute: (k) => stageAttrs.delete(k)
+  };
+  const hudPillEl = makeDomEl('div', 'hud-now-playing');
+  const hudTitleEl = makeDomEl('span', 'hud-now-title');
+  const hudArtistEl = makeDomEl('span', 'hud-now-artist');
+
+  const tabSongs = makeDomEl('button', 'tab-songs', ['device-tab']); tabSongs.setAttribute('data-view', 'songs'); tabSongs.setAttribute('aria-selected', 'true');
+  const tabPlaylists = makeDomEl('button', 'tab-playlists', ['device-tab']); tabPlaylists.setAttribute('data-view', 'playlists');
+  const tabArtists = makeDomEl('button', 'tab-artists', ['device-tab']); tabArtists.setAttribute('data-view', 'artists');
+  const tabSettings = makeDomEl('button', 'tab-settings', ['device-tab']); tabSettings.setAttribute('data-view', 'settings');
+
+  const navCalls = [];
+  const makeNav = (opt, fn) => {
+    const li = makeDomEl('li', '', ['nav-menu-item']);
+    li.setAttribute('data-option', opt);
+    const btn = makeDomEl('button', '', ['nav-menu-btn']);
+    btn.addEventListener('click', () => { navCalls.push(opt); fn(); });
+    li.appendChild(btn);
+    return li;
+  };
+  const navMap = {
+    'all-songs': makeNav('all-songs', () => { playlistOverlayEl.classList.add('hidden'); artistsOverlayEl.classList.add('hidden'); songsOverlayEl.classList.remove('hidden'); }),
+    'playlists': makeNav('playlists', () => { songsOverlayEl.classList.add('hidden'); artistsOverlayEl.classList.add('hidden'); playlistOverlayEl.classList.remove('hidden'); }),
+    'artists': makeNav('artists', () => { songsOverlayEl.classList.add('hidden'); playlistOverlayEl.classList.add('hidden'); artistsOverlayEl.classList.remove('hidden'); })
+  };
+
+  songsBackBtn.addEventListener('click', () => songsOverlayEl.classList.add('hidden'));
+  playlistsBackBtn.addEventListener('click', () => playlistOverlayEl.classList.add('hidden'));
+  artistsBackBtn.addEventListener('click', () => artistsOverlayEl.classList.add('hidden'));
+  queueBtn.addEventListener('click', () => {
+    playDeviceClickSound();
+    queueEl.classList.toggle('hidden');
+  });
+
+  playerContainer.appendChild(playerPill);
+  playerContainer.appendChild(panelEl);
+  panelEl.appendChild(deviceViews);
+  deviceViews.appendChild(settingsView);
+
+  const byId = {
+    'device-panel': panelEl,
+    'hamburger-button': hamburgerBtn,
+    'player-container': playerContainer,
+    'player-pill': playerPill,
+    'device-views': deviceViews,
+    'device-settings-view': settingsView,
+    'refresh-songs-btn': refreshBtn,
+    'songs-overlay': songsOverlayEl,
+    'playlist-overlay': playlistOverlayEl,
+    'artists-overlay': artistsOverlayEl,
+    'songs-back-button': songsBackBtn,
+    'playlists-back-btn': playlistsBackBtn,
+    'artists-back-btn': artistsBackBtn,
+    'queue-container': queueEl,
+    'queue-button': queueBtn,
+    'tab-songs': tabSongs,
+    'tab-playlists': tabPlaylists,
+    'tab-artists': tabArtists,
+    'tab-settings': tabSettings,
+    'canvas-host': canvasHost,
+    'crt-screen': { width: 480, height: 300, getContext: () => ({ fillRect: () => {}, clearRect: () => {}, getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }) }) },
+    'player-3d-stage': stageEl,
+    'hud-now-playing': hudPillEl,
+    'hud-now-title': hudTitleEl,
+    'hud-now-artist': hudArtistEl
+  };
+
+  const makeMock2DCtx = () => ({
+    clearRect: () => {}, fillRect: () => {}, fillText: () => {},
+    measureText: (txt) => ({ width: (txt?.length || 1) * 10 }),
+    getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: () => {},
+    createRadialGradient: () => ({ addColorStop: () => {} }),
+    createLinearGradient: () => ({ addColorStop: () => {} }),
+    beginPath: () => {}, moveTo: () => {}, lineTo: () => {}, quadraticCurveTo: () => {},
+    bezierCurveTo: () => {}, arc: () => {}, closePath: () => {}, fill: () => {}, stroke: () => {},
+    save: () => {}, restore: () => {}, translate: () => {}, scale: () => {}
+  });
+
+  const makeStubTHREE = (opts = {}) => {
+    class Vec2 { constructor(x = 0, y = 0) { this.x = x; this.y = y; } set(x, y) { this.x = x; this.y = y; return this; } distanceTo(v) { return Math.hypot(this.x - v.x, this.y - v.y); } }
+    class Vec3 {
+      constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+      set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+      copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+      clone() { return new Vec3(this.x, this.y, this.z); }
+      add() { return this; } sub() { return this; } addScaledVector() { return this; }
+      dot() { return 0; } crossVectors() { return this; } length() { return 1; } lengthSq() { return 1; }
+      setLength() { return this; } normalize() { return this; } lerp() { return this; }
+      setFromSpherical() { return this; } applyQuaternion() { return this; } applyMatrix4() { return this; }
+      transformDirection() { return this; } project() { return this; }
+    }
+    class Spherical { constructor() { this.radius = 1; this.phi = 1; this.theta = 0; } setFromVector3() { return this; } set(r, p, t) { this.radius = r; this.phi = p; this.theta = t; return this; } }
+    class Obj3D {
+      constructor() { this.position = new Vec3(); this.rotation = { x: 0, y: 0, z: 0, set: () => {} }; this.scale = new Vec3(1, 1, 1); this.quaternion = {}; this.userData = {}; this.visible = true; this.matrixWorld = {}; this.children = []; }
+      add(...xs) { this.children.push(...xs); } updateMatrixWorld() {} getWorldPosition(t = new Vec3()) { return t.copy(this.position); } worldToLocal(v) { return v; }
+    }
+    class Geo {
+      constructor() { this.attributes = { position: { count: 4, getX: () => 0, getY: () => 0, setZ: () => {} } }; }
+      setAttribute() {} setIndex() {} computeVertexNormals() {} rotateX() { return this; } rotateY() { return this; } rotateZ() { return this; } translate() { return this; } dispose() {}
+    }
+    class ColorObj { constructor(v = 0) { this.v = v; } setHex(v) { this.v = v; return this; } multiplyScalar() { return this; } copy(c) { this.v = c?.v ?? 0; return this; } clone() { return new ColorObj(this.v); } }
+    class Mat {
+      constructor(p = {}) {
+        Object.assign(this, p);
+        this.color = typeof p.color === 'object' && p.color && typeof p.color.setHex === 'function'
+          ? p.color
+          : new ColorObj(p.color ?? 0);
+      }
+      clone() { return new Mat({ ...this, color: this.color.clone() }); }
+      dispose() {}
+    }
+    class Light { constructor() { this.position = new Vec3(); this.shadow = { mapSize: new Vec2(512, 512), map: null, needsUpdate: false, camera: {}, bias: 0, normalBias: 0 }; } }
+    class Renderer {
+      constructor() {
+        this.shadowMap = {};
+        this._gl = opts.nullContext ? null : { isContextLost: () => false };
+        this.domElement = { style: {}, _captures: new Set(), addEventListener: () => {}, removeEventListener: () => {}, setPointerCapture: () => {}, hasPointerCapture: () => false, releasePointerCapture: () => {} };
+      }
+      getContext() { return this._gl; } setPixelRatio() {} setSize() {} forceContextLoss() {} render() {} dispose() {}
+    }
+    return {
+      SRGBColorSpace: 'srgb', NoColorSpace: 'NoColorSpace', ACESFilmicToneMapping: 4, PCFSoftShadowMap: 2,
+      RepeatWrapping: 1000, LinearFilter: 1006, EquirectangularReflectionMapping: 303, DoubleSide: 2,
+      TOUCH: { ROTATE: 0, DOLLY_ROTATE: 3 }, MathUtils: { degToRad: (d) => (d * Math.PI) / 180, lerp: (a, b, t) => a + (b - a) * t },
+      Vector2: Vec2, Vector3: Vec3, Spherical, Plane: class { setFromNormalAndCoplanarPoint() { return this; } }, Box3: class { setFromObject() { return this; } expandByScalar() { return this; } },
+      Color: ColorObj,
+      Scene: class extends Obj3D {}, Group: class extends Obj3D {}, PerspectiveCamera: class extends Obj3D { updateProjectionMatrix() {} lookAt() {} },
+      WebGLRenderer: Renderer, PMREMGenerator: class { compileEquirectangularShader() {} fromEquirectangular() { return { texture: {}, dispose: () => {} }; } fromScene() { return { texture: {}, dispose: () => {} }; } dispose() {} },
+      HemisphereLight: Light, DirectionalLight: Light, Shape: class { constructor() { this.holes = []; } moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} absarc() {} closePath() {} },
+      Path: class { moveTo() {} absarc() {} lineTo() {} closePath() {} }, CatmullRomCurve3: class {},
+      ExtrudeGeometry: Geo, LatheGeometry: Geo, CylinderGeometry: Geo, CapsuleGeometry: Geo, TorusGeometry: Geo, PlaneGeometry: Geo, BoxGeometry: Geo, ShapeGeometry: Geo, TubeGeometry: Geo, BufferGeometry: Geo,
+      BufferAttribute: class {}, Float32BufferAttribute: class {}, MeshBasicMaterial: Mat, MeshStandardMaterial: Mat, MeshPhysicalMaterial: Mat,
+      Mesh: class extends Obj3D { constructor(g, m) { super(); this.geometry = g; this.material = m; } },
+      CanvasTexture: class { constructor(c) { this.image = c; this.repeat = { set: () => {} }; } dispose() {} },
+      Raycaster: class { constructor() { this.ray = { direction: new Vec3(0, 0, -1), intersectPlane: () => false, intersectsBox: () => false }; } setFromCamera() {} intersectObjects() { return []; } intersectObject() { return []; } }
+    };
+  };
+  class StubOrbit { constructor(c, d) { this.camera = c; this.domElement = d; this.target = { set: () => {} }; } update() {} dispose() {} }
+
+  const storageMap = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v))
+  };
+  globalThis.requestAnimationFrame = (cb) => { const id = nextRafId++; rafQueue.push({ id, cb }); return id; };
+  globalThis.cancelAnimationFrame = (id) => { const idx = rafQueue.findIndex((item) => item.id === id); if (idx !== -1) rafQueue.splice(idx, 1); };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, writable: true, value: { userAgent: 'Mozilla/5.0', maxTouchPoints: 0 } });
+
+  globalThis.document = {
+    readyState: 'complete',
+    hidden: false,
+    body: {
+      dataset: bodyDataset,
+      classList: {
+        add: (c) => activeClasses.add(c),
+        remove: (c) => activeClasses.delete(c),
+        toggle: (c, f) => { if (f === undefined) { if (activeClasses.has(c)) activeClasses.delete(c); else activeClasses.add(c); } else if (f) activeClasses.add(c); else activeClasses.delete(c); },
+        contains: (c) => activeClasses.has(c)
+      }
+    },
+    createElement: (tag) => (tag === 'canvas' ? { width: 100, height: 100, getContext: (k) => (k === 'webgl2' || k === 'webgl' ? {} : makeMock2DCtx()) } : makeDomEl(tag)),
+    getElementById: (id) => byId[id] || null,
+    querySelector: (sel) => {
+      if (sel === '.device-body') return playerPill;
+      const m = sel.match(/^\.nav-menu-item\[data-option="([^"]+)"\]$/);
+      if (m) return navMap[m[1]] || null;
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener: (t, fn) => { docListeners[t] = docListeners[t] || []; docListeners[t].push(fn); },
+    removeEventListener: (t, fn) => { if (docListeners[t]) docListeners[t] = docListeners[t].filter((f) => f !== fn); }
+  };
+
+  globalThis.window = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    devicePixelRatio: 1,
+    location: { search: '' },
+    AudioContext: MockAudioContext,
+    document: globalThis.document,
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    addEventListener: (t, fn) => { winListeners[t] = winListeners[t] || []; winListeners[t].push(fn); },
+    removeEventListener: (t, fn) => { if (winListeners[t]) winListeners[t] = winListeners[t].filter((f) => f !== fn); },
+    dispatchEvent: (ev) => { for (const fn of (winListeners[ev.type] || []).slice()) fn(ev); },
+    HealersPlayer: {
+      getState: getPlayerSnapshot,
+      subscribe: subscribePlayerState,
+      actions: playerActions
+    }
+  };
+
+  const settle = async (promise) => {
+    let settled = false;
+    promise.finally(() => { settled = true; });
+    for (let i = 0; i < 8 && !settled; i++) {
+      await new Promise((r) => setImmediate(r));
+      if (!settled && rafQueue.length > 0) {
+        const batch = rafQueue.splice(0, rafQueue.length);
+        for (const item of batch) item.cb(30);
+      }
+    }
+    return promise;
+  };
+
+  try {
+    resetDeviceAudioForTest();
+
+    // Load real js/device-menu.js into shared test window/document
+    vm.runInNewContext(fs.readFileSync('js/device-menu.js', 'utf8'), {
+      window: globalThis.window,
+      document: globalThis.document,
+      MutationObserver: globalThis.window.MutationObserver,
+      requestAnimationFrame: globalThis.requestAnimationFrame
+    });
+    const modeBtns = Object.fromEntries(settingsView.querySelectorAll('[data-player-mode]').map((b) => [b.getAttribute('data-player-mode'), b]));
+    const findChildById = (n, id) => {
+      if (n.id === id) return n;
+      for (const c of n.children || []) { const f = findChildById(c, id); if (f) return f; }
+      return null;
+    };
+    const statusEl = findChildById(settingsView, 'mode-3d-status');
+    const viewRow = findChildById(settingsView, 'settings-3d-view-row');
+
+    const clickAndSettle = async (btn, hostObj) => {
+      const origSetMode = hostObj.setMode;
+      let modePromise = null;
+      hostObj.setMode = (...args) => {
+        modePromise = origSetMode(...args);
+        return modePromise;
+      };
+      btn.click();
+      hostObj.setMode = origSetMode;
+      assert.ok(modePromise, 'Settings radio button click must call Healers3DHost.setMode()');
+      return settle(modePromise);
+    };
+
+    // 1. Fresh startup defaults to '3d' (Black) when unset
+    const hDefault = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole })
+    }));
+    assert.strictEqual(hDefault.getMode(), '3d');
+    assert.strictEqual(stageAttrs.get('data-player-variant'), 'black');
+    assert.strictEqual(modeBtns['3d'].getAttribute('aria-checked'), 'true');
+    assert.strictEqual(statusEl.textContent, 'Black 3D player active');
+    hDefault.destroy();
+
+    // 2. Startup ?mode=retro-console alias mounts Retro directly & ?mode=basic normalizes to 2d
+    globalThis.window.location.search = '?mode=retro-console';
+    const hQueryRetro = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole })
+    }));
+    assert.strictEqual(hQueryRetro.getMode(), 'retro');
+    assert.strictEqual(stageAttrs.get('data-player-variant'), 'retro');
+    assert.strictEqual(hudTitleEl.textContent, 'Studio Tape A');
+    assert.strictEqual(modeBtns['retro'].getAttribute('aria-checked'), 'true');
+    hQueryRetro.destroy();
+
+    // 3. Startup failure on persisted 'retro' retains 'retro' preference in localStorage and retries cleanly
+    globalThis.window.location.search = '';
+    storageMap.set('healers_player_mode', 'retro');
+    let failLoadOnce = true;
+    const hRetry = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => (failLoadOnce ? Promise.reject(new Error('Transient CDN failure')) : Promise.resolve({ HealersConsole }))
+    }));
+    assert.strictEqual(hRetry.getMode(), '2d');
+    assert.strictEqual(hRetry.hasWebGLFailed(), false);
+    assert.strictEqual(storageMap.get('healers_player_mode'), 'retro', 'Transient startup failure must retain persisted preference for retry');
+    assert.strictEqual(modeBtns['retro'].disabled, false);
+    assert.strictEqual(statusEl.textContent, 'Could not load Retro Console — try again');
+    failLoadOnce = false;
+    await clickAndSettle(modeBtns['retro'], hRetry);
+    assert.strictEqual(hRetry.getMode(), 'retro');
+    hRetry.destroy();
+
+    // 4. Reload restores persisted 'retro' automatically, and Settings drives switching with uninterrupted audio
+    const host = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole })
+    }));
+    assert.strictEqual(host.getMode(), 'retro');
+    assert.strictEqual(modeBtns['retro'].getAttribute('aria-checked'), 'true');
+    assert.strictEqual(viewRow.hidden, false);
+
+    // Click Basic -> Black -> Retro in Settings UI; verify audio stays playing & untouched
+    await clickAndSettle(modeBtns['2d'], host);
+    assert.strictEqual(host.getMode(), '2d');
+    assert.strictEqual(storageMap.get('healers_player_mode'), '2d');
+    assert.strictEqual(viewRow.hidden, true);
+    assert.strictEqual(fakeAudio.paused, false);
+    assert.strictEqual(fakeAudio.currentTime, 42.5);
+
+    await clickAndSettle(modeBtns['3d'], host);
+    assert.strictEqual(host.getMode(), '3d');
+    assert.strictEqual(storageMap.get('healers_player_mode'), '3d');
+    assert.strictEqual(fakeAudio.paused, false);
+    assert.strictEqual(fakeAudio.currentTime, 42.5);
+
+    await clickAndSettle(modeBtns['retro'], host);
+    assert.strictEqual(host.getMode(), 'retro');
+    assert.strictEqual(storageMap.get('healers_player_mode'), 'retro');
+    assert.strictEqual(fakeAudio.paused, false);
+    assert.strictEqual(fakeAudio.currentTime, 42.5);
+
+    // Verify Retro controls invoke real shared playerActions & DeviceMenu navigation with single click sound
+    const retro = host.getInstance();
+    retro.callbacks.onShuffleToggle();
+    retro.callbacks.onRepeatToggle();
+    assert.strictEqual(state.isShuffle, true);
+    assert.strictEqual(state.repeatMode, 'all');
+    assert.strictEqual(retro.state.shuffle, true);
+    assert.strictEqual(retro.state.repeat, 'all');
+
+    retro.callbacks.onSeekPreview(90);
+    assert.strictEqual(state.isSeeking, true);
+    assert.strictEqual(fakeAudio.currentTime, 42.5);
+    retro.callbacks.onSeekCommit(105);
+    assert.strictEqual(state.isSeeking, false);
+    assert.strictEqual(fakeAudio.currentTime, 105);
+
+    const clicksBeforeMute = clickSoundStarts;
+    retro.callbacks.onVolumeChange(0.35);
+    retro.callbacks.onMuteToggle();
+    assert.strictEqual(state.isMuted, true);
+    assert.strictEqual(fakeAudio.muted, true);
+    assert.strictEqual(clickSoundStarts, clicksBeforeMute + 1, 'Retro sideTop mute triggers single click sound');
+    retro.callbacks.onMuteToggle();
+    assert.strictEqual(state.isMuted, false);
+    assert.strictEqual(clickSoundStarts, clicksBeforeMute + 2);
+
+    // Side pill opens Playlists without Songs render + 1 click sound
+    const clicksBeforeNav = clickSoundStarts;
+    retro.callbacks.onOpenPlaylists();
+    assert.strictEqual(panelEl.classList.contains('is-open'), true);
+    assert.strictEqual(playlistOverlayEl.classList.contains('hidden'), false);
+    assert.deepStrictEqual(navCalls, ['playlists']);
+    assert.strictEqual(clickSoundStarts, clicksBeforeNav + 1);
+
+    // Side dot when Queue is open closes Queue (which plays click sound once) and opens Artists with NO duplicate click sound
+    queueEl.classList.remove('hidden');
+    retro.callbacks.onOpenArtists();
+    assert.strictEqual(queueEl.classList.contains('hidden'), true);
+    assert.strictEqual(artistsOverlayEl.classList.contains('hidden'), false);
+    assert.deepStrictEqual(navCalls, ['playlists', 'artists']);
+    assert.strictEqual(clickSoundStarts, clicksBeforeNav + 2, 'Side dot with active Queue must emit exactly 1 click sound total');
+
+    // Switch back to Songs tab and verify rotary scroll scrolls Songs / Queue by priority
+    tabSongs.click();
+    retro.callbacks.onListScroll(75);
+    assert.strictEqual(songsListEl.scrollTop, 75);
+    queueEl.classList.remove('hidden');
+    retro.callbacks.onListScroll(60);
+    assert.strictEqual(queueEl.scrollTop, 60);
+
+    host.destroy();
+
+    // 5. Confirmed WebGL failure syncs Settings UI to disable both 3D choices
+    const hWebGLFail = await settle(createHealers3DHost({
+      loadThree: () => Promise.resolve({ THREE: makeStubTHREE({ nullContext: true }), OrbitControls: StubOrbit }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole })
+    }));
+    assert.strictEqual(hWebGLFail.getMode(), '2d');
+    assert.strictEqual(hWebGLFail.hasWebGLFailed(), true);
+    assert.strictEqual(modeBtns['2d'].disabled, false);
+    assert.strictEqual(modeBtns['3d'].disabled, true);
+    assert.strictEqual(modeBtns['retro'].disabled, true);
+    assert.strictEqual(statusEl.textContent, 'WebGL unavailable — Basic 2D active');
+    hWebGLFail.destroy();
+  } finally {
+    resetDeviceAudioForTest();
+    Object.assign(state, prevState);
+    Object.assign(elements, prevEls);
+    globalThis.document = originalDoc;
+    globalThis.window = originalWin;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCaf;
+    globalThis.ResizeObserver = originalRo;
+    globalThis.localStorage = originalStorage;
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc);
   }
 });

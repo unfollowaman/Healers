@@ -2432,8 +2432,11 @@ async function startSong(index) {
 }
 
 function togglePlayPause() {
-    if (state.currentIndex === -1 && state.songs.length > 0) {
-        startSong(0);
+    const missingSrc = typeof elements.audio?.getAttribute === 'function'
+        ? !elements.audio.getAttribute('src')
+        : !elements.audio?.src;
+    if (state.songs.length > 0 && (state.currentIndex === -1 || missingSrc)) {
+        startSong(state.currentIndex >= 0 ? state.currentIndex : 0);
         return;
     }
 
@@ -3980,7 +3983,8 @@ export const playerActions = {
     openSearchOverlay,
     startSong,
     seekToSeconds,
-    setSeekingPreview
+    setSeekingPreview,
+    playClickSound: playDeviceClickSound
 };
 
 if (typeof document !== 'undefined') {

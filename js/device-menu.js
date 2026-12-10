@@ -40,27 +40,57 @@
             settingsView.appendChild(refreshBtn);
 
             var modeRow = document.createElement('div');
-            modeRow.className = 'device-setting-row';
+            modeRow.className = 'device-setting-row device-setting-mode-row';
             var modeInfo = document.createElement('div');
             modeInfo.className = 'device-setting-info';
             var modeTitle = document.createElement('strong');
-            modeTitle.textContent = '3D Hardware Player';
+            modeTitle.textContent = 'Player Design';
             var modeSub = document.createElement('span');
             modeSub.id = 'mode-3d-status';
             modeSub.textContent = 'Checking 3D support...';
             modeInfo.appendChild(modeTitle);
             modeInfo.appendChild(modeSub);
 
-            var modeToggleBtn = document.createElement('button');
-            modeToggleBtn.id = 'toggle-3d-mode-btn';
-            modeToggleBtn.className = 'device-toggle-btn';
-            modeToggleBtn.type = 'button';
-            modeToggleBtn.setAttribute('role', 'switch');
-            modeToggleBtn.setAttribute('aria-label', 'Toggle 3D hardware player');
-            modeToggleBtn.setAttribute('aria-checked', 'false');
+            var modeGroup = document.createElement('div');
+            modeGroup.className = 'device-mode-selector';
+            modeGroup.id = 'player-mode-selector';
+            modeGroup.setAttribute('role', 'radiogroup');
+            modeGroup.setAttribute('aria-label', 'Player design');
+
+            var modeChoices = [
+                { mode: '2d', label: 'Basic' },
+                { mode: '3d', label: 'Black' },
+                { mode: 'retro', label: 'Retro Console' }
+            ];
+            var modeButtons = [];
+
+            modeChoices.forEach(function (choice) {
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'device-mode-option';
+                btn.setAttribute('role', 'radio');
+                btn.setAttribute('data-player-mode', choice.mode);
+                btn.setAttribute('aria-checked', 'false');
+                btn.textContent = choice.label;
+                btn.addEventListener('click', function () {
+                    var host = window.Healers3DHost;
+                    if (!host) return;
+                    if (typeof host.setMode === 'function') {
+                        host.setMode(choice.mode);
+                    } else if (choice.mode === '2d' && typeof host.disable3D === 'function') {
+                        host.disable3D();
+                    } else if (choice.mode === '3d' && typeof host.enable3D === 'function') {
+                        host.enable3D();
+                    } else if (typeof host.toggleMode === 'function') {
+                        host.toggleMode();
+                    }
+                });
+                modeGroup.appendChild(btn);
+                modeButtons.push(btn);
+            });
 
             modeRow.appendChild(modeInfo);
-            modeRow.appendChild(modeToggleBtn);
+            modeRow.appendChild(modeGroup);
             settingsView.appendChild(modeRow);
 
             var viewRow = document.createElement('div');
@@ -95,25 +125,54 @@
             viewRow.appendChild(viewActions);
             settingsView.appendChild(viewRow);
 
-            function sync3DSettingsUI() {
+            function sync3DSettingsUI(ev) {
+                var detail = (ev && ev.detail) || {};
                 var host = window.Healers3DHost;
-                var active = host ? host.is3DActive() : document.body.classList.contains('is-3d-active');
-                var failed = host ? host.hasWebGLFailed() : false;
-                modeToggleBtn.setAttribute('aria-checked', active ? 'true' : 'false');
-                modeToggleBtn.disabled = failed;
+                var active = host && typeof host.is3DActive === 'function'
+                    ? host.is3DActive()
+                    : (detail.active !== undefined ? Boolean(detail.active) : document.body.classList.contains('is-3d-active'));
+                var failed = host && typeof host.hasWebGLFailed === 'function'
+                    ? host.hasWebGLFailed()
+                    : Boolean(detail.webglFailed);
+                var hostMode = host && typeof host.getMode === 'function' ? host.getMode() : null;
+                var variant = (document.body.dataset && document.body.dataset.playerVariant) || '';
+                var activeMode = detail.mode || hostMode || (active ? (variant === 'retro' ? 'retro' : '3d') : '2d');
+                if (activeMode !== '2d' && activeMode !== '3d' && activeMode !== 'retro') {
+                    activeMode = active ? '3d' : '2d';
+                }
+
+                var failureInfo = host && typeof host.getFailureInfo === 'function' ? host.getFailureInfo() : null;
+                var failureCategory = detail.failureCategory || (failureInfo && failureInfo.category) || null;
+
+                modeButtons.forEach(function (btn) {
+                    var btnMode = btn.getAttribute('data-player-mode');
+                    var isChecked = btnMode === activeMode;
+                    btn.setAttribute('aria-checked', isChecked ? 'true' : 'false');
+                    if (btn.classList) {
+                        btn.classList.toggle('is-active', isChecked);
+                    }
+                    // Disable 3D choices only on confirmed WebGL capability failure
+                    btn.disabled = Boolean(failed && btnMode !== '2d');
+                });
+
                 if (failed) {
-                    modeSub.textContent = 'WebGL unavailable — 2D mode active';
+                    modeSub.textContent = 'WebGL unavailable — Basic 2D active';
+                } else if (failureCategory === 'retro_load_failed') {
+                    modeSub.textContent = 'Could not load Retro Console — try again';
+                } else if (failureCategory === 'dependency_load_failed') {
+                    modeSub.textContent = 'Could not load 3D engine — try again';
+                } else if (failureCategory === 'component_init_failed') {
+                    modeSub.textContent = '3D view failed to start — try again';
+                } else if (activeMode === 'retro') {
+                    modeSub.textContent = 'Retro Console 3D active';
+                } else if (activeMode === '3d') {
+                    modeSub.textContent = 'Black 3D player active';
                 } else {
-                    modeSub.textContent = active ? 'Interactive 3D view active' : '2D compatibility mode active';
+                    modeSub.textContent = 'Basic 2D view active';
                 }
                 viewRow.hidden = !active;
             }
 
-            modeToggleBtn.addEventListener('click', function () {
-                if (window.Healers3DHost) {
-                    window.Healers3DHost.toggleMode();
-                }
-            });
             flipBtn.addEventListener('click', function () {
                 if (window.Healers3DHost) window.Healers3DHost.flipToBackside();
             });
@@ -135,6 +194,28 @@
         }
 
         var activeTabName = 'songs';
+        var tabMap = {
+            songs: tabSongs,
+            playlists: tabPlaylists,
+            artists: tabArtists,
+            settings: tabSettings
+        };
+
+        function isTargetViewVisible(targetView) {
+            if (targetView === 'songs') {
+                return Boolean(songsOverlay && !songsOverlay.classList.contains('hidden'));
+            }
+            if (targetView === 'playlists') {
+                return Boolean(playlistOverlay && !playlistOverlay.classList.contains('hidden'));
+            }
+            if (targetView === 'artists') {
+                return Boolean(artistsOverlay && !artistsOverlay.classList.contains('hidden'));
+            }
+            if (targetView === 'settings') {
+                return Boolean(settingsView && !settingsView.hidden);
+            }
+            return false;
+        }
 
         function closeOpenOverlays() {
             if (songsOverlay && !songsOverlay.classList.contains('hidden')) {
@@ -184,8 +265,12 @@
             }
         }
 
-        function openPanel() {
+        function openPanel(initialTab) {
             if (!panel) return;
+            var targetTab = (initialTab && Object.prototype.hasOwnProperty.call(tabMap, initialTab))
+                ? initialTab
+                : 'songs';
+
             panel.classList.add('is-open');
             if (hamburgerBtn) {
                 hamburgerBtn.classList.add('is-open');
@@ -194,12 +279,50 @@
             document.body.classList.add('device-menu-open');
             panel.setAttribute('aria-hidden', 'false');
 
-            switchTab('songs');
+            switchTab(targetTab);
 
-            if (tabSongs) {
-                tabSongs.focus();
+            var focusTab = tabMap[targetTab] || tabSongs;
+            if (focusTab && typeof focusTab.focus === 'function') {
+                focusTab.focus();
             }
         }
+
+        function openTab(targetView) {
+            if (!panel || !Object.prototype.hasOwnProperty.call(tabMap, targetView)) {
+                return { ok: false, closedQueue: false };
+            }
+
+            var isOpen = panel.classList.contains('is-open');
+            var closedQueue = false;
+
+            if (!isOpen) {
+                openPanel(targetView);
+                return { ok: true, closedQueue: false };
+            }
+
+            if (queueContainer && !queueContainer.classList.contains('hidden') && queueBtn) {
+                closedQueue = true;
+                queueBtn.click();
+            }
+
+            var tabEl = tabMap[targetView];
+            var tabSelected = !tabEl || tabEl.getAttribute('aria-selected') === 'true';
+            if (!(activeTabName === targetView && tabSelected && isTargetViewVisible(targetView))) {
+                switchTab(targetView);
+            }
+
+            return { ok: true, closedQueue: closedQueue };
+        }
+
+        window.HealersDeviceMenu = {
+            openTab: openTab,
+            isPanelOpen: function () {
+                return Boolean(panel && panel.classList.contains('is-open'));
+            },
+            getActiveTab: function () {
+                return activeTabName;
+            }
+        };
 
         function closePanel(options) {
             if (!panel) return;
@@ -396,6 +519,22 @@
                 }
             });
             queueObserver.observe(queueContainer, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        }
+
+        if (songsOverlay && typeof MutationObserver === 'function') {
+            var songsObserver = new MutationObserver(function () {
+                if (!panel || !panel.classList.contains('is-open')) return;
+                var songsHidden = songsOverlay.classList.contains('hidden');
+                var playlistHidden = !playlistOverlay || playlistOverlay.classList.contains('hidden');
+                var artistsHidden = !artistsOverlay || artistsOverlay.classList.contains('hidden');
+                var queueHidden = !queueContainer || queueContainer.classList.contains('hidden');
+                var settingsHidden = !settingsView || settingsView.hidden;
+
+                if (songsHidden && playlistHidden && artistsHidden && queueHidden && settingsHidden) {
+                    closePanel({ skipFocus: true });
+                }
+            });
+            songsObserver.observe(songsOverlay, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
         }
 
         // H. Step 3 — Height Fit
