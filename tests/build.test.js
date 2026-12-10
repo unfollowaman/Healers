@@ -71,6 +71,7 @@ test('build check - all serverless and client ES modules import and resolve clea
   const modules = [
     '../js/app.js',
     '../js/device-3d.js',
+    '../js/healers-console.js',
     '../js/search.js',
     '../api/_lib/utils.js',
     '../api/_lib/catalogStore.js',
@@ -88,10 +89,31 @@ test('build check - all serverless and client ES modules import and resolve clea
 });
 
 test('build check - production branding uses Healers and excludes Auralis', () => {
-  const files = ['index.html', 'js/device-3d.js', 'js/app.js', 'js/device-menu.js', 'css/device.css'];
+  const files = ['index.html', 'js/device-3d.js', 'js/healers-console.js', 'js/app.js', 'js/device-menu.js', 'css/device.css'];
   for (const relPath of files) {
     const content = fs.readFileSync(relPath, 'utf8');
     assert.strictEqual(/auralis/i.test(content), false, `${relPath} must not contain Auralis branding`);
+  }
+});
+
+test('build check - Retro Console lazy loading, single audio/visualizer DOM, and deprecated symbol exclusion', () => {
+  const html = fs.readFileSync('index.html', 'utf8');
+  assert.match(html, /https:\/\/cdn\.jsdelivr\.net\/npm\/three@0\.168\.0\/build\/three\.module\.js/);
+  assert.strictEqual((html.match(/src=["']\/js\/device-3d\.js["']/g) || []).length, 1, 'device-3d.js must be loaded once');
+  assert.strictEqual(/src=["']\/js\/healers-console\.js["']/.test(html), false, 'healers-console.js must be dynamically imported, not statically script-loaded');
+  assert.strictEqual((html.match(/id=["']audio-player["']/g) || []).length, 1);
+  assert.strictEqual((html.match(/id=["']crt-screen["']/g) || []).length, 1);
+  assert.strictEqual((html.match(/id=["']hud-now-playing["']/g) || []).length, 1);
+  assert.strictEqual((html.match(/id=["']hud-now-title["']/g) || []).length, 1);
+  assert.strictEqual((html.match(/id=["']hud-now-artist["']/g) || []).length, 1);
+
+  const device3dSrc = fs.readFileSync('js/device-3d.js', 'utf8');
+  assert.match(device3dSrc, /import\(['"]\.\/healers-console\.js['"]\)/);
+
+  const prodFiles = ['index.html', 'css/device.css', 'js/app.js', 'js/device-3d.js', 'js/device-menu.js', 'js/healers-console.js'];
+  for (const relPath of prodFiles) {
+    const content = fs.readFileSync(relPath, 'utf8');
+    assert.strictEqual(/\b(?:DotMatrixVisualizer|bootstrapPrototype|seekDial|onSecondaryControl|toggle-3d-mode-btn)\b/.test(content), false, `${relPath} must not reference deprecated or prototype-only symbols`);
   }
 });
 

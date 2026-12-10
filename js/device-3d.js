@@ -2032,16 +2032,30 @@ export class Healers3DPlayer {
 }
 
 const MODE_STORAGE_KEY = 'healers_player_mode';
+const FAILURE_CATEGORIES = new Set([
+  'webgl_unavailable',
+  'dependency_load_failed',
+  'retro_load_failed',
+  'component_init_failed'
+]);
+
+function normalizePlayerMode(raw) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === '2d' || val === 'basic') return '2d';
+  if (val === '3d' || val === 'black') return '3d';
+  if (val === 'retro' || val === 'retro-console' || val === 'retro_console') return 'retro';
+  return null;
+}
 
 function readPreferredMode() {
   try {
     const params = new URLSearchParams(window.location.search);
-    const paramMode = params.get('mode');
-    if (paramMode === '2d' || paramMode === '3d') return paramMode;
+    const paramMode = normalizePlayerMode(params.get('mode'));
+    if (paramMode) return paramMode;
   } catch (err) {}
   try {
-    const stored = localStorage.getItem(MODE_STORAGE_KEY);
-    if (stored === '2d' || stored === '3d') return stored;
+    const stored = normalizePlayerMode(localStorage.getItem(MODE_STORAGE_KEY));
+    if (stored) return stored;
   } catch (err) {}
   return '3d';
 }
@@ -2052,6 +2066,16 @@ function savePreferredMode(mode) {
   } catch (err) {}
 }
 
+function classify3DFailure(err, defaultCategory = 'component_init_failed') {
+  const explicit = err?.failureCategory || err?.code;
+  if (FAILURE_CATEGORIES.has(explicit)) return explicit;
+  const msg = String(err?.message || err || '');
+  if (/webgl\s+(?:unavailable|context\s+lost|not\s+supported)|error\s+creating\s+webgl\s+context/i.test(msg)) {
+    return 'webgl_unavailable';
+  }
+  return FAILURE_CATEGORIES.has(defaultCategory) ? defaultCategory : 'component_init_failed';
+}
+
 export async function createHealers3DHost({
   loadThree = async () => {
     const [THREE, { OrbitControls }] = await Promise.all([
@@ -2059,11 +2083,15 @@ export async function createHealers3DHost({
       import('three/addons/controls/OrbitControls.js')
     ]);
     return { THREE, OrbitControls };
-  }
+  },
+  loadRetroConsole = async () => import('./healers-console.js')
 } = {}) {
   const hostEl = document.getElementById('canvas-host');
   const crtCanvas = document.getElementById('crt-screen');
   const stageEl = document.getElementById('player-3d-stage');
+  const hudNowPlaying = document.getElementById('hud-now-playing');
+  const hudNowTitle = document.getElementById('hud-now-title');
+  const hudNowArtist = document.getElementById('hud-now-artist');
   const btnReset = document.getElementById('btn-reset-view');
   const btnFlip = document.getElementById('btn-inspect-back');
   const btnZoomIn = document.getElementById('btn-zoom-in');
@@ -2073,123 +2101,487 @@ export async function createHealers3DHost({
 
   if (!hostEl || !bridge) return null;
 
-  let player3D = null;
+  let activeInstance = null;
+  let activeVariant = null;
   let unsubscribe = null;
+  let currentMode = '2d';
+  let desiredMode = readPreferredMode();
+  let last3DMode = desiredMode === 'retro' ? 'retro' : '3d';
   let is3DActive = false;
   let webglFailed = false;
-  let initInFlight = false;
-  let desiredMode = readPreferredMode();
+  let failureInfo = { category: null, message: null, retryable: true };
+  let lastRetroConsoleCtor = null;
+  let switchToken = 0;
+  let isTransitioning = false;
+  let initialized = false;
+  let destroyed = false;
+  let lastHudTitle = null;
+  let lastHudArtist = null;
 
   const announce = (msg) => {
     if (liveRegion) liveRegion.textContent = msg;
   };
 
-  const syncFromHost = (snapshot) => {
-    if (player3D && !player3D.disposed && snapshot) {
-      player3D.setState(snapshot);
+  const modeToVariant = (mode) => {
+    if (mode === 'retro') return 'retro';
+    if (mode === '3d') return 'black';
+    return null;
+  };
+
+  const applyVariantAttributes = (mode) => {
+    const variant = modeToVariant(mode);
+    const threeActive = variant !== null;
+    if (threeActive) {
+      document.body.classList?.add?.('is-3d-active');
+    } else {
+      document.body.classList?.remove?.('is-3d-active');
+    }
+    if (document.body.dataset) {
+      if (variant) document.body.dataset.playerVariant = variant;
+      else delete document.body.dataset.playerVariant;
+    }
+    if (stageEl) {
+      if (variant) {
+        stageEl.setAttribute?.('data-player-variant', variant);
+      } else {
+        stageEl.removeAttribute?.('data-player-variant');
+        if (stageEl.dataset) delete stageEl.dataset.playerVariant;
+      }
+      stageEl.setAttribute?.('aria-hidden', threeActive ? 'false' : 'true');
+    }
+    if (hudNowPlaying) {
+      hudNowPlaying.setAttribute?.('aria-hidden', mode === 'retro' ? 'false' : 'true');
     }
   };
 
-  const activate2DFallback = (reason = null, persist = false) => {
-    desiredMode = '2d';
+  const updateHudMetadata = (snapshot, force = false) => {
+    if (!hudNowTitle && !hudNowArtist) return;
+    if (!force && currentMode !== 'retro' && activeVariant !== 'retro') return;
+    const nextTitle = snapshot?.track?.title || 'No Song Loaded';
+    const nextArtist = snapshot?.track?.artist || 'Ready to play';
+    if (hudNowTitle && (force || nextTitle !== lastHudTitle)) {
+      hudNowTitle.textContent = nextTitle;
+      lastHudTitle = nextTitle;
+    }
+    if (hudNowArtist && (force || nextArtist !== lastHudArtist)) {
+      hudNowArtist.textContent = nextArtist;
+      lastHudArtist = nextArtist;
+    }
+  };
+
+  const resolveScrollableListTarget = () => {
+    const panelEl = document.getElementById('device-panel');
+    if (!panelEl || !panelEl.classList?.contains('is-open')) return null;
+
+    const queueEl = document.getElementById('queue-container');
+    if (queueEl && !queueEl.classList?.contains('hidden')) {
+      return queueEl;
+    }
+
+    const tabSongs = document.getElementById('tab-songs');
+    const songsOverlay = document.getElementById('songs-overlay');
+    const isSongsTabSelected = tabSongs ? tabSongs.getAttribute?.('aria-selected') === 'true' : true;
+    if (songsOverlay && !songsOverlay.classList?.contains('hidden') && isSongsTabSelected) {
+      const listContainer =
+        songsOverlay.querySelector?.('.songs-list-container') ||
+        document.querySelector?.('.songs-list-container');
+      if (listContainer && (listContainer.scrollHeight || 0) > (listContainer.clientHeight || 0)) {
+        return listContainer;
+      }
+      if ((songsOverlay.scrollHeight || 0) > (songsOverlay.clientHeight || 0)) {
+        return songsOverlay;
+      }
+      return listContainer || songsOverlay;
+    }
+
+    return null;
+  };
+
+  const handleRetroListScroll = (deltaPx) => {
+    const el = resolveScrollableListTarget();
+    if (!el) return;
+    const maxScroll = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
+    if (maxScroll <= 0) return;
+    const cur = Number(el.scrollTop) || 0;
+    el.scrollTop = Math.max(0, Math.min(maxScroll, cur + deltaPx));
+  };
+
+  const syncFromHost = (snapshot) => {
+    if (destroyed || !snapshot) return;
+    if (currentMode === 'retro' || activeVariant === 'retro') {
+      updateHudMetadata(snapshot, false);
+    }
+    if (activeInstance && !activeInstance.disposed) {
+      activeInstance.setState(snapshot);
+    }
+  };
+
+  const emitModeChange = (reason = null, categoryOverride = failureInfo.category) => {
+    window.dispatchEvent(new CustomEvent('healers:3dmodechange', {
+      detail: {
+        active: is3DActive,
+        mode: currentMode,
+        variant: modeToVariant(currentMode),
+        webglFailed,
+        failureCategory: categoryOverride || null,
+        reason: reason ? String(reason.message || reason) : null
+      }
+    }));
+  };
+
+  const teardownActive3D = () => {
     if (unsubscribe) {
       unsubscribe();
       unsubscribe = null;
     }
-    if (player3D) {
-      player3D.destroy();
-      player3D = null;
+    const outgoing = activeInstance;
+    activeInstance = null;
+    activeVariant = null;
+    if (outgoing) {
+      outgoing.destroy?.();
     }
+    hostEl.innerHTML = '';
+  };
+
+  const activate2DFallback = (reason = null, optsOrPersist = false) => {
+    const opts = typeof optsOrPersist === 'object' && optsOrPersist !== null
+      ? optsOrPersist
+      : { persist: Boolean(optsOrPersist) };
+    const persist = Boolean(opts.persist);
+    const resolvedCategory = reason
+      ? (opts.category || classify3DFailure(reason))
+      : null;
+    const isConfirmedWebGL = Boolean(reason && resolvedCategory === 'webgl_unavailable');
+
+    if (isConfirmedWebGL && !activeInstance && currentMode === '2d' && !is3DActive && webglFailed && initialized) {
+      return;
+    }
+
+    teardownActive3D();
+    currentMode = '2d';
+    desiredMode = '2d';
     is3DActive = false;
-    if (reason) webglFailed = true;
-    document.body.classList.remove('is-3d-active');
-    if (stageEl) stageEl.setAttribute('aria-hidden', 'true');
-    if (persist) savePreferredMode('2d');
-    window.dispatchEvent(new CustomEvent('healers:3dmodechange', {
-      detail: { active: false, webglFailed, reason: reason ? String(reason.message || reason) : null }
-    }));
+    initialized = true;
+    lastHudTitle = null;
+    lastHudArtist = null;
+
+    if (isConfirmedWebGL) {
+      webglFailed = true;
+      failureInfo = {
+        category: 'webgl_unavailable',
+        message: String(reason.message || reason),
+        retryable: false
+      };
+      if (persist) savePreferredMode('2d');
+    } else if (reason) {
+      webglFailed = false;
+      failureInfo = {
+        category: resolvedCategory || 'component_init_failed',
+        message: String(reason.message || reason),
+        retryable: true
+      };
+    } else {
+      if (!webglFailed) {
+        failureInfo = { category: null, message: null, retryable: true };
+      }
+      if (persist) savePreferredMode('2d');
+    }
+
+    applyVariantAttributes('2d');
+    emitModeChange(reason, failureInfo.category);
+
     if (reason) {
       console.warn('[Healers3DHost] Falling back to 2D player:', reason);
       announce('Switched to 2D player');
     }
   };
 
-  const mount3D = async (persist = false) => {
-    desiredMode = '3d';
-    if (persist) savePreferredMode('3d');
-    if (initInFlight || is3DActive) return true;
-    initInFlight = true;
-    try {
-      const { THREE, OrbitControls } = await loadThree();
-      if (!THREE || !OrbitControls) throw new Error('Three.js modules unavailable');
-      if (desiredMode !== '3d') {
-        initInFlight = false;
-        return false;
-      }
+  const handleLoadFailure = (err, category) => {
+    const message = String(err?.message || err || 'Failed to load 3D module');
+    failureInfo = { category, message, retryable: true };
+    if (activeInstance && !activeInstance.disposed && is3DActive) {
+      // Preserve the currently healthy active experience untouched
+      desiredMode = currentMode;
+      emitModeChange(err, category);
+    } else {
+      activate2DFallback(err, { category, persist: false });
+    }
+    return false;
+  };
 
-      // Reveal stage before measuring container dimensions and wait one frame for ResizeObserver on #crt-screen
-      document.body.classList.add('is-3d-active');
-      if (stageEl) stageEl.setAttribute('aria-hidden', 'false');
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      if (desiredMode !== '3d') {
-        document.body.classList.remove('is-3d-active');
-        if (stageEl) stageEl.setAttribute('aria-hidden', 'true');
-        initInFlight = false;
-        return false;
-      }
+  const waitNextFrame = () => new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(resolve);
+    } else {
+      resolve();
+    }
+  });
 
-      let failedSync = false;
-      const instance = new Healers3DPlayer({
-        THREE,
-        OrbitControls,
+  const createComponentInstance = (targetMode, deps, snapshot, onFallback) => {
+    let instance = null;
+    const isStale = () => destroyed || !instance || instance !== activeInstance || instance.disposed;
+    const handleFallback = (err) => onFallback(err, instance);
+
+    if (targetMode === 'retro') {
+      const RetroCtor = deps.RetroConsoleCtor;
+      instance = new RetroCtor({
+        THREE: deps.THREE,
+        container: hostEl,
+        crtCanvas,
+        initialState: snapshot,
+        callbacks: {
+          onPrevious: () => { if (!isStale()) bridge.actions.playPrev(); },
+          onPlayPause: () => { if (!isStale()) bridge.actions.togglePlayPause(); },
+          onNext: () => { if (!isStale()) bridge.actions.playNext(); },
+          onShuffleToggle: () => { if (!isStale()) bridge.actions.toggleShuffle(); },
+          onRepeatToggle: () => { if (!isStale()) bridge.actions.cycleRepeatMode(); },
+          onQueueToggle: () => { if (!isStale()) bridge.actions.toggleQueue(); },
+          onVolumeChange: (val) => { if (!isStale()) bridge.actions.setVolume(val); },
+          onSeekPreview: (sec) => { if (!isStale()) bridge.actions.setSeekingPreview(true, sec); },
+          onSeekCommit: (sec) => { if (!isStale()) bridge.actions.seekToSeconds(sec); },
+          onSeekCancel: () => { if (!isStale()) bridge.actions.setSeekingPreview(false); },
+          onMuteToggle: () => {
+            if (isStale()) return;
+            bridge.actions.playClickSound?.();
+            bridge.actions.toggleMute();
+          },
+          onListScroll: (deltaPx) => { if (!isStale()) handleRetroListScroll(deltaPx); },
+          onOpenPlaylists: () => {
+            if (isStale()) return;
+            const res = window.HealersDeviceMenu?.openTab('playlists');
+            if (!res?.closedQueue) bridge.actions.playClickSound?.();
+          },
+          onOpenArtists: () => {
+            if (isStale()) return;
+            const res = window.HealersDeviceMenu?.openTab('artists');
+            if (!res?.closedQueue) bridge.actions.playClickSound?.();
+          }
+        },
+        onFallback: handleFallback
+      });
+    } else {
+      instance = new Healers3DPlayer({
+        THREE: deps.THREE,
+        OrbitControls: deps.OrbitControls,
         container: hostEl,
         crtCanvas,
         callbacks: {
-          onPlayPause: () => bridge.actions.togglePlayPause(),
-          onPrevious: () => bridge.actions.playPrev(),
-          onNext: () => bridge.actions.playNext(),
-          onShuffleToggle: () => bridge.actions.toggleShuffle(),
-          onRepeatToggle: () => bridge.actions.cycleRepeatMode(),
-          onQueueOpen: () => bridge.actions.toggleQueue(),
-          onSeekPreview: (sec) => bridge.actions.setSeekingPreview(true, sec),
-          onSeekCommit: (sec) => bridge.actions.seekToSeconds(sec),
-          onSeekCancel: () => bridge.actions.setSeekingPreview(false)
+          onPlayPause: () => { if (!isStale()) bridge.actions.togglePlayPause(); },
+          onPrevious: () => { if (!isStale()) bridge.actions.playPrev(); },
+          onNext: () => { if (!isStale()) bridge.actions.playNext(); },
+          onShuffleToggle: () => { if (!isStale()) bridge.actions.toggleShuffle(); },
+          onRepeatToggle: () => { if (!isStale()) bridge.actions.cycleRepeatMode(); },
+          onQueueOpen: () => { if (!isStale()) bridge.actions.toggleQueue(); },
+          onSeekPreview: (sec) => { if (!isStale()) bridge.actions.setSeekingPreview(true, sec); },
+          onSeekCommit: (sec) => { if (!isStale()) bridge.actions.seekToSeconds(sec); },
+          onSeekCancel: () => { if (!isStale()) bridge.actions.setSeekingPreview(false); }
         },
-        onFallback: (err) => {
-          failedSync = true;
-          activate2DFallback(err, false);
-        }
+        onFallback: handleFallback
       });
+    }
+    return instance;
+  };
 
-      if (failedSync || instance.disposed || desiredMode !== '3d') {
-        if (!instance.disposed) instance.destroy();
-        initInFlight = false;
+  const tryBuildWithFallbackGuard = (targetMode, deps) => {
+    let failedSync = false;
+    let syncErr = null;
+    let built = null;
+    const initSnapshot = bridge.getState();
+
+    const onInstanceFallback = (err, srcInstance) => {
+      const cat = classify3DFailure(err);
+      if (!srcInstance) {
+        failedSync = true;
+        syncErr = err instanceof Error ? err : new Error(String(err));
+        if (!syncErr.failureCategory) syncErr.failureCategory = cat;
+        return;
+      }
+      if (srcInstance !== activeInstance || destroyed) return;
+      activate2DFallback(err, { category: cat, persist: cat === 'webgl_unavailable' });
+    };
+
+    try {
+      built = createComponentInstance(targetMode, deps, initSnapshot, onInstanceFallback);
+    } catch (ctorErr) {
+      failedSync = true;
+      syncErr = syncErr || (ctorErr instanceof Error ? ctorErr : new Error(String(ctorErr)));
+      if (!syncErr.failureCategory) {
+        syncErr.failureCategory = classify3DFailure(syncErr, 'component_init_failed');
+      }
+    }
+
+    return { instance: built, failedSync, syncErr };
+  };
+
+  const activateMountedInstance = (mode, instance, persist, reason = null, failureCat = null) => {
+    activeInstance = instance;
+    activeVariant = modeToVariant(mode);
+    currentMode = mode;
+    desiredMode = mode;
+    is3DActive = true;
+    webglFailed = false;
+    initialized = true;
+    failureInfo = failureCat
+      ? { category: failureCat, message: String(reason?.message || reason || ''), retryable: true }
+      : { category: null, message: null, retryable: true };
+    if (persist && !failureCat) savePreferredMode(mode);
+
+    applyVariantAttributes(mode);
+    if (mode === 'retro') {
+      lastHudTitle = null;
+      lastHudArtist = null;
+    }
+
+    // Re-read fresh snapshot immediately before subscribing so updates during init are never lost
+    const liveSnapshot = bridge.getState();
+    syncFromHost(liveSnapshot);
+    unsubscribe = bridge.subscribe(syncFromHost);
+
+    emitModeChange(reason, failureCat);
+  };
+
+  const setMode = async (rawTargetMode, persist = true) => {
+    if (destroyed) return false;
+    const targetMode = normalizePlayerMode(rawTargetMode);
+    if (!targetMode) return false;
+
+    if (targetMode !== '2d') {
+      last3DMode = targetMode;
+    }
+
+    if (
+      initialized &&
+      !isTransitioning &&
+      currentMode === targetMode &&
+      (targetMode === '2d' || (activeInstance && !activeInstance.disposed))
+    ) {
+      if (persist) savePreferredMode(targetMode);
+      return true;
+    }
+
+    if (webglFailed && targetMode !== '2d') {
+      return false;
+    }
+
+    const token = ++switchToken;
+    desiredMode = targetMode;
+    isTransitioning = true;
+
+    try {
+      if (targetMode === '2d') {
+        activate2DFallback(null, { persist });
+        return true;
+      }
+
+      // Keep any currently active experience alive while async dependencies load
+      let loadedThree;
+      try {
+        loadedThree = await loadThree();
+      } catch (err) {
+        if (token !== switchToken || destroyed) return false;
+        return handleLoadFailure(err, 'dependency_load_failed');
+      }
+
+      if (token !== switchToken || destroyed) return false;
+
+      const { THREE, OrbitControls } = loadedThree || {};
+      if (!THREE || ((targetMode === '3d' || currentMode === '3d') && !OrbitControls)) {
+        return handleLoadFailure(new Error('Three.js modules unavailable'), 'dependency_load_failed');
+      }
+
+      let RetroConsoleCtor = lastRetroConsoleCtor;
+      if (targetMode === 'retro') {
+        let retroMod;
+        try {
+          retroMod = await loadRetroConsole();
+        } catch (err) {
+          if (token !== switchToken || destroyed) return false;
+          return handleLoadFailure(err, 'retro_load_failed');
+        }
+        if (token !== switchToken || destroyed) return false;
+
+        RetroConsoleCtor = retroMod?.HealersConsole || retroMod?.default || null;
+        if (typeof RetroConsoleCtor !== 'function') {
+          return handleLoadFailure(new Error('Retro Console module unavailable'), 'retro_load_failed');
+        }
+        lastRetroConsoleCtor = RetroConsoleCtor;
+      }
+
+      // Reveal stage for ResizeObserver measurement without flipping active variant until mount succeeds
+      const wasActive = is3DActive;
+      if (!wasActive) {
+        document.body.classList?.add?.('is-3d-active');
+        stageEl?.setAttribute?.('aria-hidden', 'false');
+      }
+      await waitNextFrame();
+      if (token !== switchToken || destroyed) {
+        if (!wasActive && token === switchToken && !destroyed) {
+          applyVariantAttributes(currentMode);
+        }
         return false;
       }
 
-      player3D = instance;
-      is3DActive = true;
-      webglFailed = false;
+      const previousHealthyMode = (activeInstance && !activeInstance.disposed && is3DActive && currentMode !== targetMode)
+        ? currentMode
+        : null;
 
-      syncFromHost(bridge.getState());
-      unsubscribe = bridge.subscribe(syncFromHost);
+      // Dual Pre-Dispose & Pre-Mount checks: guarantee single active renderer at a time
+      teardownActive3D();
+      if (token !== switchToken || destroyed) return false;
 
-      window.dispatchEvent(new CustomEvent('healers:3dmodechange', {
-        detail: { active: true, webglFailed: false, reason: null }
-      }));
-      initInFlight = false;
+      const deps = { THREE, OrbitControls, RetroConsoleCtor };
+      const attempt = tryBuildWithFallbackGuard(targetMode, deps);
+
+      if (token !== switchToken || destroyed) {
+        if (attempt.instance && !attempt.instance.disposed) attempt.instance.destroy?.();
+        return false;
+      }
+
+      if (attempt.failedSync || !attempt.instance || attempt.instance.disposed) {
+        if (attempt.instance && !attempt.instance.disposed) attempt.instance.destroy?.();
+        const errObj = attempt.syncErr || new Error('3D initialization failed');
+        const cat = classify3DFailure(errObj, 'component_init_failed');
+
+        // Safe rollback to previous healthy 3D mode on non-WebGL component init failure
+        const canRollback =
+          cat === 'component_init_failed' &&
+          previousHealthyMode &&
+          (previousHealthyMode === '3d' ? Boolean(deps.OrbitControls) : Boolean(deps.RetroConsoleCtor));
+
+        if (canRollback) {
+          const rollback = tryBuildWithFallbackGuard(previousHealthyMode, deps);
+          if (token !== switchToken || destroyed) {
+            if (rollback.instance && !rollback.instance.disposed) rollback.instance.destroy?.();
+            return false;
+          }
+          if (!rollback.failedSync && rollback.instance && !rollback.instance.disposed) {
+            activateMountedInstance(previousHealthyMode, rollback.instance, false, errObj, 'component_init_failed');
+            return false;
+          }
+          if (rollback.instance && !rollback.instance.disposed) rollback.instance.destroy?.();
+          const rbErr = rollback.syncErr || errObj;
+          const rbCat = classify3DFailure(rbErr, 'component_init_failed');
+          activate2DFallback(rbErr, { category: rbCat, persist: rbCat === 'webgl_unavailable' });
+          return false;
+        }
+
+        activate2DFallback(errObj, { category: cat, persist: cat === 'webgl_unavailable' });
+        return false;
+      }
+
+      activateMountedInstance(targetMode, attempt.instance, persist, null, null);
       return true;
-    } catch (err) {
-      initInFlight = false;
-      activate2DFallback(err, false);
-      return false;
+    } finally {
+      if (token === switchToken) {
+        isTransitioning = false;
+      }
     }
   };
 
-  const onHudReset = () => player3D?.resetCamera();
-  const onHudFlip = () => player3D?.flipToBackside();
-  const onHudZoomIn = () => player3D?.zoomBy(0.84);
-  const onHudZoomOut = () => player3D?.zoomBy(1.18);
+  const onHudReset = () => activeInstance?.resetCamera?.();
+  const onHudFlip = () => activeInstance?.flipToBackside?.();
+  const onHudZoomIn = () => activeInstance?.zoomBy?.(0.84);
+  const onHudZoomOut = () => activeInstance?.zoomBy?.(1.18);
 
   btnReset?.addEventListener('click', onHudReset);
   btnFlip?.addEventListener('click', onHudFlip);
@@ -2197,11 +2589,11 @@ export async function createHealers3DHost({
   btnZoomOut?.addEventListener('click', onHudZoomOut);
 
   const onKeyDown = (e) => {
-    if (!is3DActive || !player3D || player3D.disposed) return;
+    if (!is3DActive || !activeInstance || activeInstance.disposed) return;
     const isInputFocused = e.target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || e.target.isContentEditable);
     if (isInputFocused) return;
     if (e.key === '0' || e.key === 'Home') {
-      player3D.resetCamera();
+      activeInstance.resetCamera?.();
     }
   };
   document.addEventListener('keydown', onKeyDown);
@@ -2209,20 +2601,29 @@ export async function createHealers3DHost({
   const api = {
     is3DActive: () => is3DActive,
     hasWebGLFailed: () => webglFailed,
-    getInstance: () => player3D,
-    enable3D: () => mount3D(true),
-    disable3D: () => activate2DFallback(null, true),
-    toggleMode: () => (desiredMode === '3d' ? activate2DFallback(null, true) : mount3D(true)),
-    resetCamera: () => player3D?.resetCamera(),
-    flipToBackside: () => player3D?.flipToBackside(),
-    triggerButtonFeedback: (id) => player3D?.triggerButtonFeedback(id),
+    getMode: () => currentMode,
+    setMode: (mode, persist = true) => setMode(mode, persist),
+    getFailureInfo: () => ({ ...failureInfo }),
+    getInstance: () => activeInstance,
+    enable3D: () => setMode(last3DMode || '3d', true),
+    disable3D: () => setMode('2d', true),
+    toggleMode: () => ((is3DActive || (isTransitioning && desiredMode !== '2d'))
+      ? setMode('2d', true)
+      : setMode(last3DMode || '3d', true)),
+    resetCamera: () => activeInstance?.resetCamera?.(),
+    flipToBackside: () => activeInstance?.flipToBackside?.(),
+    triggerButtonFeedback: (id) => activeInstance?.triggerButtonFeedback?.(id),
     destroy: () => {
+      if (destroyed) return;
+      destroyed = true;
+      switchToken++;
+      isTransitioning = false;
       btnReset?.removeEventListener('click', onHudReset);
       btnFlip?.removeEventListener('click', onHudFlip);
       btnZoomIn?.removeEventListener('click', onHudZoomIn);
       btnZoomOut?.removeEventListener('click', onHudZoomOut);
       document.removeEventListener('keydown', onKeyDown);
-      activate2DFallback(null, false);
+      activate2DFallback(null, { persist: false });
     }
   };
 
@@ -2230,11 +2631,7 @@ export async function createHealers3DHost({
     window.Healers3DHost = api;
   }
 
-  if (readPreferredMode() === '3d') {
-    await mount3D(false);
-  } else {
-    activate2DFallback(null, false);
-  }
+  await setMode(readPreferredMode(), false);
 
   return api;
 }
