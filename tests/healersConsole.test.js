@@ -708,6 +708,57 @@ test('HealersConsole r0.168.0 migration, no double-linearization, and pre-pass m
   }
 });
 
+test('HealersConsole assigns distinct per-component hex materials matching reference palette', () => {
+  const env = setupMockEnv();
+  try {
+    const THREE = createMockThree();
+    const console3D = new HealersConsole({
+      THREE,
+      container: env.container,
+      initialState: { duration: 120, currentTime: 30 }
+    });
+
+    const m = console3D.materials;
+    assert.strictEqual(m.porcelain.color.hex, 0xF2D7CC);
+    assert.strictEqual(m.charcoalSide.color.hex, 0x937D7A);
+    assert.strictEqual(m.charcoalRear.color.hex, 0x6B5956);
+    assert.strictEqual(m.btnIvory.color.hex, 0xF1D5C2);
+    assert.strictEqual(m.progressFillPink.color.hex, 0xFD67C0);
+    assert.strictEqual(m.progressThumb.color.hex, 0xECD6CA);
+
+    // Play/Pause, Repeat, Volume Knob wall, and Top Loop each own a distinct yellow material
+    assert.strictEqual(console3D.buttons.get('playPause').capMesh.material, m.btnPlayYellow);
+    assert.strictEqual(console3D.buttons.get('repeat').capMesh.material, m.btnRepeatYellow);
+    assert.strictEqual(m.btnPlayYellow.color.hex, 0xFECF5B);
+    assert.strictEqual(m.btnRepeatYellow.color.hex, 0xF8B707);
+    assert.strictEqual(m.btnKnobYellow.color.hex, 0xF9B800);
+    assert.strictEqual(m.tabYellow.color.hex, 0xFEBF18);
+    assert.notStrictEqual(m.btnPlayYellow, m.btnRepeatYellow);
+
+    // Shuffle and SD card tab use distinct blues
+    assert.strictEqual(console3D.buttons.get('shuffle').capMesh.material, m.btnBlue);
+    assert.strictEqual(m.btnBlue.color.hex, 0x185FEF);
+    assert.strictEqual(m.tabBlue.color.hex, 0x3167FD);
+
+    // Queue, Lanyard collar, and Side Switch use distinct reds
+    assert.strictEqual(console3D.buttons.get('queue').capMesh.material, m.btnRedOrange);
+    assert.strictEqual(console3D.buttons.get('sideTop').capMesh.material, m.sideSwitchRed);
+    assert.strictEqual(m.btnRedOrange.color.hex, 0xF03224);
+    assert.strictEqual(m.lanyardRed.color.hex, 0xD54E35);
+    assert.strictEqual(m.sideSwitchRed.color.hex, 0xC3422D);
+
+    // Side pill and side dot own distinct magentas
+    assert.strictEqual(console3D.buttons.get('sidePill').capMesh.material, m.sideMagentaPill);
+    assert.strictEqual(console3D.buttons.get('sideDot').capMesh.material, m.sideMagentaDot);
+    assert.strictEqual(m.sideMagentaPill.color.hex, 0xB01D6D);
+    assert.strictEqual(m.sideMagentaDot.color.hex, 0xB31B70);
+
+    console3D.dispose();
+  } finally {
+    env.restore();
+  }
+});
+
 test('HealersConsole stateless button callbacks, side controls, and zero optimistic mutations', () => {
   const env = setupMockEnv();
   const events = [];
@@ -1218,9 +1269,18 @@ test('HealersConsole zero-sized CRT deferral, material rebinding, camera control
     env.stepFrame(200);
     env.stepFrame(300);
     env.stepFrame(400);
-    thirdTex.needsUpdate = false;
     env.stepFrame(500);
+    thirdTex.needsUpdate = false;
+    const rendersAtIdle = THREE._tracker.renderCount;
+    env.stepFrame(600);
     assert.strictEqual(thirdTex.needsUpdate, false);
+    assert.strictEqual(THREE._tracker.renderCount, rendersAtIdle, 'Static idle frames must skip redundant WebGL render passes');
+
+    // Explicit state update or camera change immediately triggers a render
+    c.setState({ volume: 0.42 });
+    env.stepFrame(616);
+    assert.strictEqual(THREE._tracker.renderCount, rendersAtIdle + 1);
+    assert.strictEqual(c.renderer.shadowMap.autoUpdate, false);
 
     // Disposing clears active CRT texture once and resets screenTexture reference
     const disposedBeforeCleanup = THREE._tracker.disposedTexs;

@@ -283,3 +283,111 @@ test('build check - device-crt batches off-dots when moveTo is available and cap
     global.cancelAnimationFrame = originalCaf;
   }
 });
+
+test('build check - device-crt renders compact stationary top-left dot-matrix track badge only in Retro Console mode', () => {
+  const code = fs.readFileSync('js/device-crt.js', 'utf8');
+  const rafCallbacks = [];
+  const fillStylesUsed = [];
+  const arcCoords = [];
+  const backdropRects = [];
+
+  const originalWindow = global.window;
+  const originalDocument = global.document;
+  const originalRaf = global.requestAnimationFrame;
+  const originalCaf = global.cancelAnimationFrame;
+
+  try {
+    let currentVariant = 'retro';
+    let currentTrack = { title: 'HI', artist: 'ACE' };
+
+    global.window = {
+      innerWidth: 1200,
+      devicePixelRatio: 1,
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      addEventListener: () => {},
+      HealersPlayer: { getState: () => ({ track: currentTrack }) }
+    };
+
+    const mockCtx = {
+      _fillStyle: '',
+      set fillStyle(v) { this._fillStyle = v; },
+      get fillStyle() { return this._fillStyle; },
+      fillRect: (x, y, w, h) => {
+        if (String(mockCtx._fillStyle).startsWith('rgba(8, 9, 16,')) {
+          backdropRects.push({ x, y, w, h, fill: mockCtx._fillStyle });
+        }
+      },
+      beginPath: () => {},
+      moveTo: () => {},
+      arc: (x, y, r) => {
+        if (mockCtx._fillStyle === '#FFFFFF' || mockCtx._fillStyle === '#E2C6FF') {
+          arcCoords.push({ style: mockCtx._fillStyle, x, y, r });
+        }
+      },
+      fill: () => {
+        fillStylesUsed.push(mockCtx._fillStyle);
+      }
+    };
+
+    global.document = {
+      readyState: 'complete',
+      body: {
+        dataset: {
+          get playerVariant() { return currentVariant; }
+        },
+        classList: { contains: (c) => c === 'is-3d-active' }
+      },
+      querySelector: (sel) => (sel === '#crt-screen' ? {
+        width: 480,
+        height: 300,
+        getContext: () => mockCtx,
+        getBoundingClientRect: () => ({ width: 480, height: 300 })
+      } : null),
+      getElementById: () => null,
+      addEventListener: () => {}
+    };
+    global.requestAnimationFrame = (cb) => { rafCallbacks.push(cb); return rafCallbacks.length; };
+    global.cancelAnimationFrame = () => {};
+
+    new Function(code)();
+    rafCallbacks.shift()(33.3);
+
+    assert.ok(fillStylesUsed.includes('#FFFFFF'), 'Retro mode must render batched white title LED dots');
+    assert.ok(fillStylesUsed.includes('#E2C6FF'), 'Retro mode must render batched lavender artist LED dots');
+    assert.ok(backdropRects.length === 1, 'Retro mode must draw a single translucent dark corner backdrop');
+    assert.ok(backdropRects[0].x < 30 && backdropRects[0].y < 30, 'Backdrop must sit in the top-left corner');
+    assert.ok(backdropRects[0].w <= 480 * 0.72 && backdropRects[0].h < 90, 'Badge must remain compact in the top-left corner');
+
+    // Verify compact reduced dot radii (< full 48x30 cell dot radius of 3.6px at 480px) and top-left placement
+    const titleDots = arcCoords.filter((d) => d.style === '#FFFFFF');
+    const artistDots = arcCoords.filter((d) => d.style === '#E2C6FF');
+    assert.ok(titleDots.length > 0 && titleDots.every((d) => d.y < 50 && d.x < 120 && d.r < 2.2));
+    assert.ok(artistDots.length > 0 && artistDots.every((d) => d.y < 85 && d.x < 120 && d.r < 2.0));
+
+    // Verify long title truncates cleanly and remains stationary across frames (no marquee motion)
+    currentTrack = { title: 'BOHEMIAN RHAPSODY DELUXE EDITION', artist: 'QUEEN SYMPHONIC BAND' };
+    arcCoords.length = 0;
+    rafCallbacks.shift()(500);
+    const firstFrameSnapshot = arcCoords.map((d) => `${d.style}:${d.x.toFixed(2)},${d.y.toFixed(2)}`);
+
+    arcCoords.length = 0;
+    rafCallbacks.shift()(2500);
+    const laterFrameSnapshot = arcCoords.map((d) => `${d.style}:${d.x.toFixed(2)},${d.y.toFixed(2)}`);
+    assert.deepStrictEqual(laterFrameSnapshot, firstFrameSnapshot, 'Corner dot-matrix text must remain stationary across frames');
+    assert.ok(arcCoords.every((d) => d.x < 480 * 0.75 && d.y < 100));
+
+    // Switching out of Retro mode disables on-screen dot text overlay
+    currentVariant = 'black';
+    fillStylesUsed.length = 0;
+    backdropRects.length = 0;
+    rafCallbacks.shift()(2550);
+    assert.strictEqual(fillStylesUsed.includes('#FFFFFF'), false);
+    assert.strictEqual(fillStylesUsed.includes('#E2C6FF'), false);
+    assert.strictEqual(backdropRects.length, 0);
+  } finally {
+    global.window = originalWindow;
+    global.document = originalDocument;
+    global.requestAnimationFrame = originalRaf;
+    global.cancelAnimationFrame = originalCaf;
+  }
+});
