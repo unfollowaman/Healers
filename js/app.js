@@ -1062,7 +1062,7 @@ export function getArtistsList() {
         }
         artist.songs.push(song);
         artist.totalDuration += (song.duration || 0);
-        artist.latestIdx = Math.max(artist.latestIdx, originalIdx);
+        artist.latestIdx = Math.min(artist.latestIdx, originalIdx);
         if (song.coverFileId && !artist.covers.includes(song.coverFileId)) {
             artist.covers.push(song.coverFileId);
         }
@@ -1082,7 +1082,7 @@ export function getArtistsList() {
     } else if (state.artistSortOrder === 'count') {
         list.sort((a, b) => b.songs.length - a.songs.length || stringCollator.compare(a.name, b.name));
     } else if (state.artistSortOrder === 'recent') {
-        list.sort((a, b) => b.latestIdx - a.latestIdx || stringCollator.compare(a.name, b.name));
+        list.sort((a, b) => a.latestIdx - b.latestIdx || stringCollator.compare(a.name, b.name));
     }
 
     return list;
@@ -1922,8 +1922,8 @@ export function getSortedSongIndices() {
 
     const items = new Array(len);
 
-    if (state.sortOrder === 'newest') {
-        // Since backend API returns oldest first (index 0), populate in reverse order in a single pass
+    if (state.sortOrder === 'oldest') {
+        // state.songs is stored newest-first (index 0), so populate in reverse order for oldest-first
         for (let i = 0; i < len; i++) {
             const originalIndex = len - 1 - i;
             items[i] = { song: state.songs[originalIndex], originalIndex };
@@ -1939,7 +1939,7 @@ export function getSortedSongIndices() {
         return items.sort((a, b) => stringCollator.compare(a.song.title || 'Untitled', b.song.title || 'Untitled'));
     }
 
-    // Default 'oldest' order
+    // Default 'newest' order (matches newest-first catalog/queue order)
     return items;
 }
 
@@ -2575,7 +2575,8 @@ export async function loadSongs() {
             throw new Error(payload?.error || 'Unable to load songs.');
         }
 
-        state.songs = Array.isArray(payload) ? payload : [];
+        // Backend API returns oldest-first; reverse so newest song is index 0 (initial track & top of queue)
+        state.songs = Array.isArray(payload) ? payload.slice().reverse() : [];
         state.isCatalogLoaded = true;
         MurexSearch.buildIndex(state.songs);
 
@@ -2639,13 +2640,20 @@ async function refreshCatalog() {
             throw new Error(payload?.error || `Server error (${response.status})`);
         }
 
-        const newSongs = Array.isArray(payload) ? payload : [];
+        const newSongs = Array.isArray(payload) ? payload.slice().reverse() : [];
         const prevCount = state.songs.length;
+        const currentFileId = getCurrentSong()?.file_id;
         state.songs = newSongs;
         state.isCatalogLoaded = true;
 
         MurexSearch.buildIndex(state.songs);
 
+        if (currentFileId && state.songs.length > 0) {
+            const matchedIdx = state.songs.findIndex((s) => s.file_id === currentFileId);
+            if (matchedIdx !== -1) {
+                state.currentIndex = matchedIdx;
+            }
+        }
         if (state.currentIndex === -1 && state.songs.length > 0) {
             state.currentIndex = 0;
             updateNowPlaying(getCurrentSong());

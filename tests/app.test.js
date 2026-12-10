@@ -175,10 +175,10 @@ test('loadSongs - populates state and updates UI on success', async (t) => {
 
   try {
     await loadSongs();
-    assert.deepStrictEqual(state.songs, mockSongs);
+    assert.deepStrictEqual(state.songs, [...mockSongs].reverse());
     assert.strictEqual(state.currentIndex, 0);
-    assert.strictEqual(elements.nowTitle.textContent, 'Test Song 1');
-    assert.strictEqual(elements.nowArtist.textContent, 'Test Artist 1');
+    assert.strictEqual(elements.nowTitle.textContent, 'Test Song 2');
+    assert.strictEqual(elements.nowArtist.textContent, 'Test Artist 2');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -890,7 +890,7 @@ test('getArtistsList correctly groups songs, covers, total durations, and latest
   assert.ok(alpha);
   assert.strictEqual(alpha.songs.length, 3);
   assert.strictEqual(alpha.totalDuration, 500); // 180 + 220 + 100
-  assert.strictEqual(alpha.latestIdx, 3);
+  assert.strictEqual(alpha.latestIdx, 0);
   assert.deepStrictEqual(alpha.covers, ['cover_1', 'cover_3']);
 
   const beta = artists.find((a) => a.name === 'Artist Beta');
@@ -899,6 +899,11 @@ test('getArtistsList correctly groups songs, covers, total durations, and latest
   assert.strictEqual(beta.totalDuration, 200);
   assert.strictEqual(beta.latestIdx, 1);
   assert.deepStrictEqual(beta.covers, ['cover_2']);
+
+  state.artistSortOrder = 'recent';
+  const recentArtists = getArtistsList();
+  assert.strictEqual(recentArtists[0].name, 'Artist Alpha');
+  state.artistSortOrder = 'alphabetical';
 });
 
 test('performance benchmark: getArtistsList Map.has+get vs single-pass Map.get', (t) => {
@@ -1012,24 +1017,24 @@ test('getSortedSongIndices - correctly maps and sorts tracks across sort modes',
     { file_id: 's3', title: 'Gamma Song' }
   ];
 
-  // 1. newest (reverse order)
+  // 1. newest (matches newest-first state.songs order)
   state.sortOrder = 'newest';
   const newestResult = getSortedSongIndices();
   assert.strictEqual(newestResult.length, 3);
-  assert.strictEqual(newestResult[0].song.title, 'Gamma Song');
-  assert.strictEqual(newestResult[0].originalIndex, 2);
+  assert.strictEqual(newestResult[0].song.title, 'Beta Song');
+  assert.strictEqual(newestResult[0].originalIndex, 0);
   assert.strictEqual(newestResult[1].song.title, 'Alpha Song');
   assert.strictEqual(newestResult[1].originalIndex, 1);
-  assert.strictEqual(newestResult[2].song.title, 'Beta Song');
-  assert.strictEqual(newestResult[2].originalIndex, 0);
+  assert.strictEqual(newestResult[2].song.title, 'Gamma Song');
+  assert.strictEqual(newestResult[2].originalIndex, 2);
 
-  // 2. oldest (original order)
+  // 2. oldest (reverse of newest-first state.songs)
   state.sortOrder = 'oldest';
   const oldestResult = getSortedSongIndices();
-  assert.strictEqual(oldestResult[0].song.title, 'Beta Song');
-  assert.strictEqual(oldestResult[0].originalIndex, 0);
-  assert.strictEqual(oldestResult[2].song.title, 'Gamma Song');
-  assert.strictEqual(oldestResult[2].originalIndex, 2);
+  assert.strictEqual(oldestResult[0].song.title, 'Gamma Song');
+  assert.strictEqual(oldestResult[0].originalIndex, 2);
+  assert.strictEqual(oldestResult[2].song.title, 'Beta Song');
+  assert.strictEqual(oldestResult[2].originalIndex, 0);
 
   // 3. alphabetical
   state.sortOrder = 'alphabetical';
@@ -2036,6 +2041,11 @@ test('Healers3DPlayer and createHealers3DHost - WebGL/loader failure triggers gr
     const hostWebGL = await createHealers3DHost({
       loadThree: async () => ({
         THREE: {
+          Scene: class {},
+          PerspectiveCamera: class {},
+          WebGLRenderer: class {
+            constructor() { throw new Error('WebGL unavailable'); }
+          },
           Raycaster: class {},
           Vector2: class {},
           Plane: class {},
@@ -2234,6 +2244,19 @@ test('createHealers3DHost - 3-mode switching (2d / 3d / retro), sync-before-subs
     host.destroy();
     assert.strictEqual(subListeners.size, 0);
     assert.strictEqual(createdInstances.every((i) => i.disposed), true);
+
+    // Default mode when no stored preference or ?mode= param is set must be 'retro'
+    delete fakeStorage.data.healers_player_mode;
+    failRetroLoad = false;
+    const defaultHost = await createHealers3DHost({
+      loadThree: async () => ({ THREE: {}, OrbitControls: class {} }),
+      loadRetroConsole: () => Promise.resolve({ HealersConsole: MockRetroConsole })
+    });
+    assert.strictEqual(defaultHost.getMode(), 'retro');
+    assert.strictEqual(defaultHost.is3DActive(), true);
+    assert.strictEqual(stageAttrs.get('data-player-variant'), 'retro');
+    assert.strictEqual(bodyDataset.playerVariant, 'retro');
+    defaultHost.destroy();
   } finally {
     globalThis.document = originalDoc;
     globalThis.window = originalWin;
@@ -3642,15 +3665,15 @@ test('Step 5 Integration — startup modes, persistence, real Settings/DeviceMen
       return settle(modePromise);
     };
 
-    // 1. Fresh startup defaults to '3d' (Black) when unset
+    // 1. Fresh startup defaults to 'retro' (Retro Console) when unset
     const hDefault = await settle(createHealers3DHost({
       loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
       loadRetroConsole: () => Promise.resolve({ HealersConsole })
     }));
-    assert.strictEqual(hDefault.getMode(), '3d');
-    assert.strictEqual(stageAttrs.get('data-player-variant'), 'black');
-    assert.strictEqual(modeBtns['3d'].getAttribute('aria-checked'), 'true');
-    assert.strictEqual(statusEl.textContent, 'Black 3D player active');
+    assert.strictEqual(hDefault.getMode(), 'retro');
+    assert.strictEqual(stageAttrs.get('data-player-variant'), 'retro');
+    assert.strictEqual(modeBtns['retro'].getAttribute('aria-checked'), 'true');
+    assert.strictEqual(statusEl.textContent, 'Retro Console 3D active');
     hDefault.destroy();
 
     // 2. Startup ?mode=retro-console alias mounts Retro directly & ?mode=basic normalizes to 2d
