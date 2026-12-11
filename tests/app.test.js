@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
-import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime } from '../js/device-3d.js';
+import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime, normalizePlayerMode } from '../js/device-3d.js';
 import { HealersConsole } from '../js/healers-console.js';
 
 test('randomInt - produces integer within [0, maxExclusive)', (t) => {
@@ -3896,5 +3896,776 @@ test('Step 5 Integration — startup modes, persistence, real Settings/DeviceMen
     globalThis.ResizeObserver = originalRo;
     globalThis.localStorage = originalStorage;
     if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc);
+  }
+});
+
+test('The One (Phase 1) - snapshot coverFileId, mode aliases, host transitions, WebGL immunity, cleanup, and continuous audio', async () => {
+  const prevState = { ...state };
+  const prevEls = { ...elements };
+  const originalDoc = globalThis.document;
+  const originalWin = globalThis.window;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalStorage = globalThis.localStorage;
+
+  const activeClasses = new Set();
+  const stageAttrs = new Map();
+  const stageDataset = {};
+  const theOneStageAttrs = new Map();
+  const theOneStageDataset = {};
+  const bodyDataset = {};
+  const hudTitleEl = { textContent: '' };
+  const hudArtistEl = { textContent: '' };
+  const hudPillEl = { attributes: {}, setAttribute(k, v) { this.attributes[k] = v; } };
+  const canvasHostEl = { clientWidth: 960, clientHeight: 720, dataset: {}, innerHTML: 'stale-3d', appendChild() {}, classList: { add: () => {}, remove: () => {}, toggle: () => {} } };
+  const theOneHostEl = { clientWidth: 960, clientHeight: 720, dataset: {}, innerHTML: 'stale-one', appendChild() {}, classList: { add: () => {}, remove: () => {}, toggle: () => {} } };
+  const subListeners = new Set();
+  const createdInstances = [];
+  const dispatchedEvents = [];
+  const originalCaf = globalThis.cancelAnimationFrame;
+  const originalRo = globalThis.ResizeObserver;
+  const activeTimers = new Set();
+
+  // Shared mock <audio> to verify zero playback interruptions across mode transitions
+  let audioPauseCalls = 0;
+  let audioLoadCalls = 0;
+  const mockAudio = {
+    src: '/api/stream?file_id=file-a',
+    paused: false,
+    ended: false,
+    currentTime: 42.5,
+    duration: 215,
+    volume: 0.85,
+    muted: false,
+    pause() { audioPauseCalls++; this.paused = true; },
+    load() { audioLoadCalls++; }
+  };
+
+  try {
+    // 1. Verify getPlayerSnapshot().track.coverFileId tracks song changes & defaults to null
+    state.songs = [
+      { file_id: 'file-a', file_unique_id: 'uid-a', title: 'Track A', performer: 'Artist A', duration: 215, coverFileId: 'cover-abc-123' },
+      { file_id: 'file-b', file_unique_id: 'uid-b', title: 'Track B', performer: 'Artist B', duration: 180, coverFileId: null }
+    ];
+    state.currentIndex = 0;
+    elements.audio = mockAudio;
+    elements.nowTitle = { textContent: 'Track A' };
+    elements.nowArtist = { textContent: 'Artist A' };
+
+    const snapA = getPlayerSnapshot();
+    assert.strictEqual(snapA.track.coverFileId, 'cover-abc-123');
+    assert.strictEqual(snapA.track.id, 'uid-a');
+    assert.strictEqual(snapA.track.fileId, 'file-a');
+
+    state.currentIndex = 1;
+    const snapB = getPlayerSnapshot();
+    assert.strictEqual(snapB.track.coverFileId, null);
+    assert.strictEqual(snapB.track.title, 'Track B');
+
+    state.currentIndex = -1;
+    const snapEmpty = getPlayerSnapshot();
+    assert.strictEqual(snapEmpty.track.coverFileId, null);
+
+    state.currentIndex = 0;
+
+    // 2. Verify all supported mode aliases in normalizePlayerMode
+    assert.strictEqual(normalizePlayerMode('the-one'), 'the-one');
+    assert.strictEqual(normalizePlayerMode('the_one'), 'the-one');
+    assert.strictEqual(normalizePlayerMode('the one'), 'the-one');
+    assert.strictEqual(normalizePlayerMode('one'), 'the-one');
+    assert.strictEqual(normalizePlayerMode('  THE-ONE  '), 'the-one');
+    assert.strictEqual(normalizePlayerMode('  OnE '), 'the-one');
+    assert.strictEqual(normalizePlayerMode('basic'), '2d');
+    assert.strictEqual(normalizePlayerMode('black'), '3d');
+    assert.strictEqual(normalizePlayerMode('retro_console'), 'retro');
+    assert.strictEqual(normalizePlayerMode('unknown-mode'), null);
+
+    const fakeStorage = {
+      data: { healers_player_mode: '2d' },
+      getItem(k) { return this.data[k] ?? null; },
+      setItem(k, v) { this.data[k] = String(v); }
+    };
+
+    let threeLoadCount = 0;
+    let retroLoadCount = 0;
+    let theOneLoadCount = 0;
+    let failWebGL = false;
+    let failTheOneLoad = false;
+    let pendingTheOneResolvers = [];
+    let pendingRetroResolvers = [];
+
+    class MockTheOnePlayer {
+      constructor({ container, crtCanvas, initialState, callbacks }) {
+        this.kind = 'the-one';
+        this.container = container;
+        this.crtCanvas = crtCanvas;
+        this.disposed = false;
+        this.callbacks = callbacks;
+        this.stateHistory = [initialState];
+        createdInstances.push(this);
+      }
+      setState(s) {
+        this.stateHistory.push(s);
+      }
+      destroy() {
+        this.disposed = true;
+      }
+    }
+
+    class MockRetroConsole {
+      constructor({ initialState, callbacks }) {
+        this.kind = 'retro';
+        this.disposed = false;
+        this.callbacks = callbacks;
+        this.stateHistory = [initialState];
+        createdInstances.push(this);
+      }
+      setState(s) { this.stateHistory.push(s); }
+      resetCamera() {}
+      flipToBackside() {}
+      triggerButtonFeedback() {}
+      destroy() { this.disposed = true; }
+    }
+
+    const makeMockGeo = () => ({
+      attributes: { position: { count: 4, getX: () => 0, getY: () => 0, setZ: () => {} } },
+      setAttribute() {}, setIndex() {}, computeVertexNormals() {},
+      rotateX() { return this; }, rotateY() { return this; }, rotateZ() { return this; }, translate() { return this; },
+      dispose() {}
+    });
+    const makeMockMat = (p = {}) => ({
+      ...p,
+      color: (p.color && typeof p.color.setHex === 'function') ? p.color : { setHex() { return this; }, multiplyScalar() { return this; } },
+      clone() { return makeMockMat({ ...this, color: undefined }); },
+      dispose() {}
+    });
+    const makeMockVec3 = () => ({
+      x: 0, y: 0, z: 0,
+      set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; },
+      copy() { return this; }, clone() { return makeMockVec3(); },
+      add() { return this; }, sub() { return this; }, addScaledVector() { return this; },
+      dot() { return 0; }, crossVectors() { return this; },
+      length() { return 1; }, lengthSq() { return 1; }, setLength() { return this; },
+      normalize() { return this; }, lerp() { return this; },
+      setFromSpherical() { return this; }, applyQuaternion() { return this; },
+      applyMatrix4() { return this; }, transformDirection() { return this; }, project() { return this; }
+    });
+    const makeMockObj3D = () => ({
+      position: makeMockVec3(),
+      rotation: { x: 0, y: 0, z: 0, set() {} },
+      scale: makeMockVec3(),
+      quaternion: {},
+      userData: {},
+      visible: true,
+      matrixWorld: {},
+      children: [],
+      add(...items) { this.children.push(...items); },
+      updateMatrixWorld() {},
+      getWorldPosition(t = makeMockVec3()) { return t; },
+      worldToLocal(v) { return v; }
+    });
+    const makeMockTHREE = () => ({
+      SRGBColorSpace: 'srgb',
+      NoColorSpace: 'NoColorSpace',
+      ACESFilmicToneMapping: 4,
+      PCFSoftShadowMap: 2,
+      RepeatWrapping: 1000,
+      LinearFilter: 1006,
+      EquirectangularReflectionMapping: 303,
+      DoubleSide: 2,
+      TOUCH: { ROTATE: 0, DOLLY_ROTATE: 3 },
+      MathUtils: {
+        degToRad: (d) => (d * Math.PI) / 180,
+        lerp: (a, b, t) => a + (b - a) * t
+      },
+      Vector2: class { constructor(x = 0, y = 0) { this.x = x; this.y = y; } set(x, y) { this.x = x; this.y = y; return this; } distanceTo() { return 0; } },
+      Vector3: class { constructor() { return makeMockVec3(); } },
+      Spherical: class { setFromVector3() { return this; } set() { return this; } },
+      Plane: class { setFromNormalAndCoplanarPoint() { return this; } },
+      Box3: class { setFromObject() { return this; } expandByScalar() { return this; } },
+      Color: class { setHex() { return this; } multiplyScalar() { return this; } },
+      Scene: class { constructor() { return makeMockObj3D(); } },
+      Group: class { constructor() { return makeMockObj3D(); } },
+      PerspectiveCamera: class { constructor() { return { ...makeMockObj3D(), updateProjectionMatrix() {}, lookAt() {} }; } },
+      WebGLRenderer: class {
+        constructor() {
+          if (failWebGL) throw new Error('WebGL unavailable');
+          this.shadowMap = { enabled: false, type: null };
+          this._gl = { isContextLost: () => false };
+          this.domElement = { style: {}, parentNode: null, addEventListener() {}, removeEventListener() {} };
+        }
+        getContext() { return this._gl; }
+        setPixelRatio() {}
+        setSize() {}
+        forceContextLoss() {}
+        render() {}
+        dispose() {}
+      },
+      PMREMGenerator: class { fromScene() { return { texture: {}, dispose() {} }; } dispose() {} },
+      HemisphereLight: class { constructor() { return makeMockObj3D(); } },
+      DirectionalLight: class { constructor() { return makeMockObj3D(); } },
+      PlaneGeometry: class { constructor() { return makeMockGeo(); } },
+      BoxGeometry: class { constructor() { return makeMockGeo(); } },
+      CylinderGeometry: class { constructor() { return makeMockGeo(); } },
+      CapsuleGeometry: class { constructor() { return makeMockGeo(); } },
+      ExtrudeGeometry: class { constructor() { return makeMockGeo(); } },
+      LatheGeometry: class { constructor() { return makeMockGeo(); } },
+      ShapeGeometry: class { constructor() { return makeMockGeo(); } },
+      BufferGeometry: class { constructor() { return makeMockGeo(); } },
+      BufferAttribute: class {},
+      Float32BufferAttribute: class {},
+      Shape: class { constructor() { this.holes = []; } moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} absarc() {} closePath() {} },
+      Path: class { moveTo() {} absarc() {} lineTo() {} closePath() {} },
+      MeshBasicMaterial: class { constructor(p) { return makeMockMat(p); } },
+      MeshStandardMaterial: class { constructor(p) { return makeMockMat(p); } },
+      MeshPhysicalMaterial: class { constructor(p) { return makeMockMat(p); } },
+      Mesh: class { constructor(g, m) { return { ...makeMockObj3D(), geometry: g, material: m }; } },
+      CanvasTexture: class { constructor(c) { this.image = c; this.repeat = { x: 1, y: 1, set() {} }; } dispose() {} },
+      Raycaster: class { setFromCamera() {} intersectObjects() { return []; } }
+    });
+
+    const mock2dCtx = {
+      fillStyle: '', strokeStyle: '', lineWidth: 1, lineCap: 'round', lineJoin: 'round',
+      font: '', textAlign: 'center', textBaseline: 'middle',
+      fillRect() {}, clearRect() {}, fillText() {},
+      measureText: () => ({ width: 20 }),
+      getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData() {},
+      createRadialGradient: () => ({ addColorStop() {} }),
+      createLinearGradient: () => ({ addColorStop() {} }),
+      beginPath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+      arc() {}, closePath() {}, fill() {}, stroke() {},
+      save() {}, restore() {}, translate() {}, scale() {}
+    };
+
+    const mockActionCalls = [];
+    globalThis.localStorage = fakeStorage;
+    globalThis.requestAnimationFrame = (cb) => {
+      const t = setImmediate(() => {
+        activeTimers.delete(t);
+        cb(performance.now());
+      });
+      activeTimers.add(t);
+      return t;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+      if (id) {
+        clearImmediate(id);
+        activeTimers.delete(id);
+      }
+    };
+    globalThis.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    globalThis.document = {
+      hidden: false,
+      createElement: (tag) => (tag === 'canvas' ? { width: 480, height: 300, style: {}, getContext: (k) => (k === 'webgl2' || k === 'webgl' ? (failWebGL ? null : {}) : mock2dCtx) } : {}),
+      getElementById: (id) => {
+        if (id === 'canvas-host') return canvasHostEl;
+        if (id === 'the-one-host') return theOneHostEl;
+        if (id === 'player-3d-stage') {
+          return {
+            dataset: stageDataset,
+            setAttribute: (k, v) => stageAttrs.set(k, v),
+            removeAttribute: (k) => stageAttrs.delete(k)
+          };
+        }
+        if (id === 'player-the-one-stage') {
+          return {
+            dataset: theOneStageDataset,
+            setAttribute: (k, v) => theOneStageAttrs.set(k, v),
+            removeAttribute: (k) => theOneStageAttrs.delete(k)
+          };
+        }
+        if (id === 'crt-screen') return { width: 480, height: 300, getContext: () => mock2dCtx };
+        if (id === 'hud-now-playing') return hudPillEl;
+        if (id === 'hud-now-title') return hudTitleEl;
+        if (id === 'hud-now-artist') return hudArtistEl;
+        return null;
+      },
+      body: {
+        dataset: bodyDataset,
+        classList: {
+          add: (c) => activeClasses.add(c),
+          remove: (c) => activeClasses.delete(c),
+          contains: (c) => activeClasses.has(c)
+        }
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+
+    globalThis.window = {
+      innerWidth: 1024,
+      innerHeight: 768,
+      devicePixelRatio: 1,
+      location: { search: '' },
+      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: (ev) => dispatchedEvents.push(ev),
+      HealersPlayer: {
+        getState: () => getPlayerSnapshot(),
+        subscribe: (fn) => {
+          subListeners.add(fn);
+          return () => subListeners.delete(fn);
+        },
+        actions: {
+          ...playerActions,
+          togglePlayPause: () => mockActionCalls.push('togglePlayPause'),
+          playPrev: () => mockActionCalls.push('playPrev'),
+          playNext: () => mockActionCalls.push('playNext')
+        }
+      }
+    };
+
+    class MockOrbitControls {
+      constructor() { this.target = makeMockVec3(); }
+      update() {}
+      dispose() {}
+    }
+
+    const host = await createHealers3DHost({
+      loadThree: async () => {
+        threeLoadCount++;
+        return { THREE: makeMockTHREE(), OrbitControls: MockOrbitControls };
+      },
+      loadRetroConsole: () => {
+        retroLoadCount++;
+        if (pendingRetroResolvers.length > 0) {
+          return new Promise((res) => pendingRetroResolvers.push(res));
+        }
+        return Promise.resolve({ HealersConsole: MockRetroConsole });
+      },
+      loadTheOnePlayer: () => {
+        theOneLoadCount++;
+        if (failTheOneLoad) return Promise.reject(new Error('The One chunk failed'));
+        if (pendingTheOneResolvers.length > 0) {
+          return new Promise((res) => pendingTheOneResolvers.push(res));
+        }
+        return Promise.resolve({ HealersTheOnePlayer: MockTheOnePlayer });
+      }
+    });
+
+    const seenInstances = new Set();
+    const assertInvariants = (expectedMode) => {
+      assert.strictEqual(host.getMode(), expectedMode);
+      const currentInst = host.getInstance();
+      if (currentInst) seenInstances.add(currentInst);
+      createdInstances.forEach((i) => seenInstances.add(i));
+      const liveInstances = Array.from(seenInstances).filter((i) => !i.disposed);
+      if (expectedMode === '2d') {
+        assert.strictEqual(host.is3DActive(), false);
+        assert.strictEqual(currentInst, null);
+        assert.strictEqual(liveInstances.length, 0);
+        assert.strictEqual(subListeners.size, 0);
+        assert.strictEqual(activeClasses.has('is-3d-active'), false);
+        assert.strictEqual(activeClasses.has('is-the-one-active'), false);
+        assert.strictEqual(bodyDataset.playerVariant, undefined);
+        assert.strictEqual(stageAttrs.has('data-player-variant'), false);
+        assert.strictEqual(stageAttrs.get('aria-hidden'), 'true');
+        assert.strictEqual(theOneStageAttrs.has('data-player-variant'), false);
+        assert.strictEqual(theOneStageAttrs.get('aria-hidden'), 'true');
+        assert.strictEqual(hudPillEl.attributes['aria-hidden'], 'true');
+      } else if (expectedMode === 'the-one') {
+        assert.strictEqual(host.is3DActive(), false);
+        assert.strictEqual(liveInstances.length, 1);
+        assert.strictEqual(liveInstances[0], currentInst);
+        assert.strictEqual(liveInstances[0].kind, 'the-one');
+        assert.strictEqual(subListeners.size, 1);
+        assert.strictEqual(activeClasses.has('is-3d-active'), false);
+        assert.strictEqual(activeClasses.has('is-the-one-active'), true);
+        assert.strictEqual(bodyDataset.playerVariant, 'the-one');
+        assert.strictEqual(stageAttrs.has('data-player-variant'), false);
+        assert.strictEqual(stageAttrs.get('aria-hidden'), 'true');
+        assert.strictEqual(theOneStageAttrs.get('data-player-variant'), 'the-one');
+        assert.strictEqual(theOneStageAttrs.get('aria-hidden'), 'false');
+        assert.strictEqual(hudPillEl.attributes['aria-hidden'], 'true');
+      } else {
+        const expectedVariant = expectedMode === 'retro' ? 'retro' : 'black';
+        assert.strictEqual(host.is3DActive(), true);
+        assert.strictEqual(liveInstances.length, 1);
+        assert.strictEqual(liveInstances[0], currentInst);
+        assert.strictEqual(subListeners.size, 1);
+        assert.strictEqual(activeClasses.has('is-3d-active'), true);
+        assert.strictEqual(activeClasses.has('is-the-one-active'), false);
+        assert.strictEqual(bodyDataset.playerVariant, expectedVariant);
+        assert.strictEqual(stageAttrs.get('data-player-variant'), expectedVariant);
+        assert.strictEqual(stageAttrs.get('aria-hidden'), 'false');
+        assert.strictEqual(theOneStageAttrs.has('data-player-variant'), false);
+        assert.strictEqual(theOneStageAttrs.get('aria-hidden'), 'true');
+        assert.strictEqual(hudPillEl.attributes['aria-hidden'], expectedMode === 'retro' ? 'false' : 'true');
+      }
+      // Audio remains playing and uninterrupted
+      assert.strictEqual(mockAudio.paused, false);
+      assert.strictEqual(mockAudio.currentTime, 42.5);
+      assert.strictEqual(audioPauseCalls, 0);
+      assert.strictEqual(audioLoadCalls, 0);
+    };
+
+    // 3. Starts in Basic ('2d') and switches to The One WITHOUT invoking loadThree()
+    assertInvariants('2d');
+    assert.strictEqual(threeLoadCount, 0);
+    assert.strictEqual(await host.setMode('the-one'), true);
+    assertInvariants('the-one');
+    assert.strictEqual(threeLoadCount, 0, 'Selecting The One must NOT invoke loadThree()');
+    assert.strictEqual(theOneLoadCount, 1);
+    assert.strictEqual(fakeStorage.data.healers_player_mode, 'the-one');
+    assert.strictEqual(canvasHostEl.innerHTML, '');
+    assert.strictEqual(host.getInstance().stateHistory.at(-1).track.coverFileId, 'cover-abc-123');
+
+    // Basic -> The One -> Basic (plus alias restoration)
+    assert.strictEqual(await host.setMode('2d'), true);
+    assertInvariants('2d');
+    assert.strictEqual(theOneHostEl.innerHTML, '');
+    assert.strictEqual(await host.setMode('one'), true);
+    assertInvariants('the-one');
+    const firstOneInst = host.getInstance();
+    assert.strictEqual(await host.setMode('basic'), true);
+    assertInvariants('2d');
+    assert.strictEqual(firstOneInst.disposed, true);
+    // Stale callback from disposed The One instance is ignored
+    firstOneInst.callbacks.onPlayPause();
+    assert.deepStrictEqual(mockActionCalls, []);
+
+    // 4. Black -> The One -> Black
+    assert.strictEqual(await host.setMode('3d'), true);
+    assertInvariants('3d');
+    assert.strictEqual(await host.setMode('the_one'), true);
+    assertInvariants('the-one');
+    assert.strictEqual(await host.setMode('3d'), true);
+    assertInvariants('3d');
+
+    // 5. Retro -> The One -> Retro
+    assert.strictEqual(await host.setMode('retro'), true);
+    assertInvariants('retro');
+    assert.strictEqual(await host.setMode('the one'), true);
+    assertInvariants('the-one');
+    assert.strictEqual(await host.setMode('retro'), true);
+    assertInvariants('retro');
+
+    // 6. Rapid overlapping switches involving The One (slow Retro overridden by fast The One, and slow The One overridden by fast Retro)
+    await host.setMode('2d');
+    pendingRetroResolvers = ['armed'];
+    const pSlowRetro = host.setMode('retro');
+    const pFastOne = host.setMode('the-one');
+    assert.strictEqual(await pFastOne, true);
+    for (const r of pendingRetroResolvers) if (typeof r === 'function') r({ HealersConsole: MockRetroConsole });
+    pendingRetroResolvers = [];
+    assert.strictEqual(await pSlowRetro, false);
+    assertInvariants('the-one');
+
+    await host.setMode('2d');
+    pendingTheOneResolvers = ['armed'];
+    const pSlowOne = host.setMode('the-one');
+    const pFastRetro = host.setMode('retro');
+    assert.strictEqual(await pFastRetro, true);
+    for (const r of pendingTheOneResolvers) if (typeof r === 'function') r({ HealersTheOnePlayer: MockTheOnePlayer });
+    pendingTheOneResolvers = [];
+    assert.strictEqual(await pSlowOne, false);
+    assertInvariants('retro');
+
+    // Non-WebGL load failure for The One while Retro is active preserves Retro untouched
+    failTheOneLoad = true;
+    assert.strictEqual(await host.setMode('the-one'), false);
+    assertInvariants('retro');
+    assert.strictEqual(host.getFailureInfo().category, 'the_one_load_failed');
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    failTheOneLoad = false;
+
+    // 7. WebGL unavailable does NOT disable The One or Basic, and allows switching between 2d <-> the-one
+    await host.setMode('2d');
+    failWebGL = true;
+    assert.strictEqual(await host.setMode('3d'), false);
+    assert.strictEqual(host.hasWebGLFailed(), true);
+    assert.strictEqual(host.getFailureInfo().category, 'webgl_unavailable');
+    assertInvariants('2d');
+
+    // Retro and Black are blocked while webglFailed === true, but The One succeeds without touching Three.js
+    const threeBeforeWebGLFail = threeLoadCount;
+    assert.strictEqual(await host.setMode('retro'), false);
+    assert.strictEqual(await host.setMode('the-one'), true);
+    assertInvariants('the-one');
+    assert.strictEqual(host.hasWebGLFailed(), true);
+    assert.strictEqual(threeLoadCount, threeBeforeWebGLFail);
+    assert.strictEqual(await host.setMode('2d'), true);
+    assertInvariants('2d');
+    assert.strictEqual(await host.setMode('the-one'), true);
+    assertInvariants('the-one');
+
+    // Host teardown clears all listeners & instances
+    host.destroy();
+    assert.strictEqual(subListeners.size, 0);
+    assert.strictEqual(Array.from(seenInstances).every((i) => i.disposed), true);
+    assert.strictEqual(theOneHostEl.innerHTML, '');
+    assert.strictEqual(canvasHostEl.innerHTML, '');
+
+    // Boot via ?mode=the-one URL query parameter without Three.js
+    threeLoadCount = 0;
+    globalThis.window.location.search = '?mode=the-one';
+    const urlHost = await createHealers3DHost({
+      loadThree: async () => { threeLoadCount++; return { THREE: makeMockTHREE(), OrbitControls: MockOrbitControls }; },
+      loadRetroConsole: async () => ({ HealersConsole: MockRetroConsole }),
+      loadTheOnePlayer: async () => ({ HealersTheOnePlayer: MockTheOnePlayer })
+    });
+    assert.strictEqual(urlHost.getMode(), 'the-one');
+    assert.strictEqual(urlHost.is3DActive(), false);
+    assert.strictEqual(threeLoadCount, 0);
+    urlHost.destroy();
+  } finally {
+    for (const t of activeTimers) clearImmediate(t);
+    activeTimers.clear();
+    Object.assign(state, prevState);
+    Object.assign(elements, prevEls);
+    globalThis.document = originalDoc;
+    globalThis.window = originalWin;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCaf;
+    globalThis.ResizeObserver = originalRo;
+    globalThis.localStorage = originalStorage;
+  }
+});
+
+test('The One (Phase 4) - real HealersTheOnePlayer host wiring, action callbacks, rollback on ctor init failure, and re-entry', async () => {
+  const originalDoc = globalThis.document;
+  const originalWin = globalThis.window;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCaf = globalThis.cancelAnimationFrame;
+  const originalRo = globalThis.ResizeObserver;
+  const originalImg = globalThis.Image;
+  const originalStorage = globalThis.localStorage;
+
+  const { HealersTheOnePlayer } = await import('../js/healers-the-one.js');
+  const activeClasses = new Set();
+  const bodyDataset = {};
+  const stageAttrs = new Map();
+  const theOneStageAttrs = new Map();
+  const subListeners = new Set();
+  const actionLog = [];
+  const createdMockImgs = [];
+
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const styleProps = {};
+    let html = '';
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      type: '', min: '', max: '', step: '', value: '', disabled: false, hidden: false,
+      src: '', alt: '', decoding: '', width: 0, height: 0, clientWidth: 360, clientHeight: 360,
+      children, parentElement: null, ownerDocument: null, dataset: {},
+      style: { _props: styleProps, setProperty(k, v) { styleProps[k] = String(v); }, getPropertyValue(k) { return styleProps[k] || ''; } },
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c)
+      },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get className() { return Array.from(classes).join(' '); },
+      set innerHTML(v) { html = String(v); if (v === '') children.length = 0; },
+      get innerHTML() { return html; },
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => { attrs.delete(k); if (k === 'src') el.src = ''; },
+      appendChild: (c) => { c.parentElement = el; children.push(c); return c; },
+      addEventListener: (t, fn) => { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      removeEventListener: (t, fn) => { if (listeners.has(t)) listeners.set(t, listeners.get(t).filter((f) => f !== fn)); },
+      dispatchEvent: (ev) => { const e = { target: el, preventDefault() {}, stopPropagation() {}, ...ev }; for (const fn of (listeners.get(e.type) || []).slice()) fn(e); },
+      click: () => el.dispatchEvent({ type: 'click' }),
+      getBoundingClientRect: () => ({ width: 360, height: 360 }),
+      getContext: (k) => (k === '2d' ? { fillStyle: '', fillRect() {}, drawImage() {} } : null)
+    };
+    return el;
+  };
+
+  let snap = {
+    track: { id: 'tr-1', fileId: 'fl-1', coverFileId: 'cov-1', title: 'First Track', artist: 'Artist One', duration: 240 },
+    isPlaying: false,
+    isSeeking: false,
+    currentTime: 30,
+    duration: 240,
+    shuffle: false,
+    repeat: 'off'
+  };
+
+  const canvasHostEl = makeEl('div');
+  const theOneHostEl = makeEl('div');
+  const crtCanvas = { width: 600, height: 360 };
+  const rafQueue = [];
+  let nextRafId = 1;
+
+  const mockDoc = {
+    hidden: false,
+    createElement: (tag) => { const el = makeEl(tag); el.ownerDocument = mockDoc; return el; },
+    getElementById: (id) => {
+      if (id === 'canvas-host') return canvasHostEl;
+      if (id === 'the-one-host') return theOneHostEl;
+      if (id === 'crt-screen') return crtCanvas;
+      if (id === 'player-3d-stage') return { dataset: {}, setAttribute: (k, v) => stageAttrs.set(k, v), removeAttribute: (k) => stageAttrs.delete(k) };
+      if (id === 'player-the-one-stage') return { dataset: {}, setAttribute: (k, v) => theOneStageAttrs.set(k, v), removeAttribute: (k) => theOneStageAttrs.delete(k) };
+      return null;
+    },
+    body: {
+      dataset: bodyDataset,
+      classList: {
+        add: (c) => activeClasses.add(c),
+        remove: (c) => activeClasses.delete(c),
+        contains: (c) => activeClasses.has(c)
+      }
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+
+  globalThis.document = mockDoc;
+  globalThis.window = {
+    devicePixelRatio: 1,
+    location: { search: '' },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => {},
+    HealersPlayer: {
+      getState: () => snap,
+      subscribe: (fn) => { subListeners.add(fn); return () => subListeners.delete(fn); },
+      actions: {
+        toggleShuffle: () => actionLog.push('toggleShuffle'),
+        playPrev: () => actionLog.push('playPrev'),
+        togglePlayPause: () => actionLog.push('togglePlayPause'),
+        playNext: () => actionLog.push('playNext'),
+        cycleRepeatMode: () => actionLog.push('cycleRepeatMode'),
+        toggleQueue: () => actionLog.push('toggleQueue'),
+        setSeekingPreview: (b, s) => actionLog.push(`seekPreview:${b}:${s ?? ''}`),
+        seekToSeconds: (s) => actionLog.push(`seekCommit:${s}`)
+      }
+    }
+  };
+  globalThis.Image = class {
+    constructor() { this.onload = null; this.onerror = null; this.naturalWidth = 512; this.naturalHeight = 512; createdMockImgs.push(this); }
+  };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  globalThis.requestAnimationFrame = (cb) => { const id = nextRafId++; rafQueue.push({ id, cb }); return id; };
+  globalThis.cancelAnimationFrame = (id) => { const idx = rafQueue.findIndex((i) => i.id === id); if (idx !== -1) rafQueue.splice(idx, 1); };
+  globalThis.localStorage = { data: { healers_player_mode: '2d' }, getItem(k) { return this.data[k] ?? null; }, setItem(k, v) { this.data[k] = String(v); } };
+
+  const settle = async (p) => {
+    let done = false;
+    p.finally(() => { done = true; });
+    for (let i = 0; i < 10 && !done; i++) {
+      await new Promise((r) => setImmediate(r));
+      if (!done && rafQueue.length > 0) rafQueue.splice(0, rafQueue.length).forEach((item) => item.cb(40));
+    }
+    return p;
+  };
+
+  class MockRetro {
+    constructor() { this.disposed = false; }
+    setState() {}
+    destroy() { this.disposed = true; }
+  }
+
+  const findByClass = (root, cls) => {
+    if (!root) return null;
+    if (root.classList?.contains(cls)) return root;
+    for (const c of root.children || []) { const f = findByClass(c, cls); if (f) return f; }
+    return null;
+  };
+
+  try {
+    let throwInOneCtor = false;
+    class FaultyOrRealTheOnePlayer extends HealersTheOnePlayer {
+      constructor(opts) {
+        if (throwInOneCtor) throw new Error('Simulated The One init crash');
+        super(opts);
+      }
+    }
+
+    const host = await settle(createHealers3DHost({
+      loadThree: async () => ({ THREE: {}, OrbitControls: class {} }),
+      loadRetroConsole: async () => ({ HealersConsole: MockRetro }),
+      loadTheOnePlayer: async () => ({ HealersTheOnePlayer: FaultyOrRealTheOnePlayer })
+    }));
+
+    // 1. Mount real HealersTheOnePlayer through host; verify container, crtCanvas, initial state, & live subscription updates
+    assert.strictEqual(await settle(host.setMode('the-one')), true);
+    const inst1 = host.getInstance();
+    assert.ok(inst1 instanceof HealersTheOnePlayer);
+    assert.strictEqual(inst1.container, theOneHostEl);
+    assert.strictEqual(inst1.crtCanvas, crtCanvas);
+    assert.strictEqual(findByClass(theOneHostEl, 'the-one-title').textContent, 'First Track');
+    assert.strictEqual(findByClass(theOneHostEl, 'the-one-remaining').textContent, '-3:30');
+
+    // Subscription update flows to active instance
+    snap = {
+      track: { id: 'tr-2', fileId: 'fl-2', coverFileId: null, title: 'Second Track', artist: 'Artist Two', duration: 120 },
+      isPlaying: true,
+      isSeeking: false,
+      currentTime: 45,
+      duration: 120,
+      shuffle: true,
+      repeat: 'one'
+    };
+    for (const fn of subListeners) fn(snap);
+    assert.strictEqual(findByClass(theOneHostEl, 'the-one-title').textContent, 'Second Track');
+    assert.strictEqual(findByClass(theOneHostEl, 'the-one-artist').textContent, 'Artist Two');
+    assert.strictEqual(findByClass(theOneHostEl, 'the-one-elapsed').textContent, '0:45');
+    assert.strictEqual(findByClass(theOneHostEl, 'the-one-remaining').textContent, '-1:15');
+
+    // All 5 card controls & scrubber dispatch exact window.HealersPlayer.actions
+    const controls = findByClass(theOneHostEl, 'the-one-controls');
+    controls.children.forEach((btn) => btn.click());
+    const scrubber = findByClass(theOneHostEl, 'the-one-scrubber');
+    scrubber.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1 });
+    scrubber.value = '500';
+    scrubber.dispatchEvent({ type: 'input' });
+    scrubber.dispatchEvent({ type: 'change' });
+    assert.deepStrictEqual(actionLog, [
+      'toggleShuffle', 'playPrev', 'togglePlayPause', 'playNext', 'cycleRepeatMode',
+      'seekPreview:true:60', 'seekCommit:60'
+    ]);
+
+    // 2. Switching away unsubscribes & disposes, and re-entering creates a fresh distinct instance
+    assert.strictEqual(await settle(host.setMode('2d')), true);
+    assert.strictEqual(inst1.disposed, true);
+    assert.strictEqual(subListeners.size, 0);
+    assert.strictEqual(await settle(host.setMode('the-one')), true);
+    const inst2 = host.getInstance();
+    assert.notStrictEqual(inst2, inst1);
+    assert.strictEqual(inst2.disposed, false);
+    assert.strictEqual(subListeners.size, 1);
+
+    // 3. Constructor init failure while Retro is active rolls back to Retro and stays retryable
+    assert.strictEqual(await settle(host.setMode('retro')), true);
+    throwInOneCtor = true;
+    assert.strictEqual(await settle(host.setMode('the-one')), false);
+    assert.strictEqual(host.getMode(), 'retro');
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().category, 'component_init_failed');
+    assert.strictEqual(host.getFailureInfo().retryable, true);
+
+    // Constructor init failure from 2d falls back to 2d retryably, then recovers cleanly
+    assert.strictEqual(await settle(host.setMode('2d')), true);
+    assert.strictEqual(await settle(host.setMode('the-one')), false);
+    assert.strictEqual(host.getMode(), '2d');
+    assert.strictEqual(host.hasWebGLFailed(), false);
+    assert.strictEqual(host.getFailureInfo().retryable, true);
+
+    throwInOneCtor = false;
+    assert.strictEqual(await settle(host.setMode('the-one')), true);
+    assert.strictEqual(host.getMode(), 'the-one');
+
+    host.destroy();
+  } finally {
+    globalThis.document = originalDoc;
+    globalThis.window = originalWin;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCaf;
+    globalThis.ResizeObserver = originalRo;
+    globalThis.Image = originalImg;
+    globalThis.localStorage = originalStorage;
   }
 });

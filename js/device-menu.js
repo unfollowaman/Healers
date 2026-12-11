@@ -60,7 +60,8 @@
             var modeChoices = [
                 { mode: '2d', label: 'Basic' },
                 { mode: '3d', label: 'Black' },
-                { mode: 'retro', label: 'Retro Console' }
+                { mode: 'retro', label: 'Retro Console' },
+                { mode: 'the-one', label: 'The One' }
             ];
             var modeButtons = [];
 
@@ -87,6 +88,26 @@
                 });
                 modeGroup.appendChild(btn);
                 modeButtons.push(btn);
+            });
+
+            modeGroup.addEventListener('keydown', function (e) {
+                var key = e.key;
+                var delta = 0;
+                if (key === 'ArrowRight' || key === 'ArrowDown') delta = 1;
+                else if (key === 'ArrowLeft' || key === 'ArrowUp') delta = -1;
+                if (!delta || !modeButtons.length) return;
+                var currentIdx = modeButtons.indexOf(e.target);
+                if (currentIdx === -1) return;
+                e.preventDefault();
+                for (var step = 1; step <= modeButtons.length; step++) {
+                    var nextIdx = (currentIdx + delta * step + modeButtons.length) % modeButtons.length;
+                    var candidate = modeButtons[nextIdx];
+                    if (candidate && !candidate.disabled) {
+                        if (typeof candidate.focus === 'function') candidate.focus();
+                        candidate.click();
+                        break;
+                    }
+                }
             });
 
             modeRow.appendChild(modeInfo);
@@ -136,8 +157,12 @@
                     : Boolean(detail.webglFailed);
                 var hostMode = host && typeof host.getMode === 'function' ? host.getMode() : null;
                 var variant = (document.body.dataset && document.body.dataset.playerVariant) || '';
-                var activeMode = detail.mode || hostMode || (active ? (variant === 'retro' ? 'retro' : '3d') : '2d');
-                if (activeMode !== '2d' && activeMode !== '3d' && activeMode !== 'retro') {
+                var activeMode = detail.mode || hostMode || (
+                    document.body.classList.contains('is-the-one-active') || variant === 'the-one'
+                        ? 'the-one'
+                        : (active ? (variant === 'retro' ? 'retro' : '3d') : '2d')
+                );
+                if (activeMode !== '2d' && activeMode !== '3d' && activeMode !== 'retro' && activeMode !== 'the-one') {
                     activeMode = active ? '3d' : '2d';
                 }
 
@@ -151,18 +176,24 @@
                     if (btn.classList) {
                         btn.classList.toggle('is-active', isChecked);
                     }
-                    // Disable 3D choices only on confirmed WebGL capability failure
-                    btn.disabled = Boolean(failed && btnMode !== '2d');
+                    // Disable 3D choices only on confirmed WebGL capability failure; keep Basic & The One enabled
+                    btn.disabled = Boolean(failed && btnMode !== '2d' && btnMode !== 'the-one');
                 });
 
                 if (failed) {
-                    modeSub.textContent = 'WebGL unavailable — Basic 2D active';
+                    modeSub.textContent = activeMode === 'the-one'
+                        ? 'WebGL unavailable — The One active'
+                        : 'WebGL unavailable — Basic 2D active';
+                } else if (failureCategory === 'the_one_load_failed') {
+                    modeSub.textContent = 'Could not load The One — try again';
                 } else if (failureCategory === 'retro_load_failed') {
                     modeSub.textContent = 'Could not load Retro Console — try again';
                 } else if (failureCategory === 'dependency_load_failed') {
                     modeSub.textContent = 'Could not load 3D engine — try again';
                 } else if (failureCategory === 'component_init_failed') {
                     modeSub.textContent = '3D view failed to start — try again';
+                } else if (activeMode === 'the-one') {
+                    modeSub.textContent = 'The One player active';
                 } else if (activeMode === 'retro') {
                     modeSub.textContent = 'Retro Console 3D active';
                 } else if (activeMode === '3d') {
@@ -389,8 +420,8 @@
                 return;
             }
 
-            // 3. Ignore clicks inside the device player body (controls, progress bar, screen, etc.)
-            if (elTarget && elTarget.closest && elTarget.closest('#player-pill, .device-body, .studio-hud')) {
+            // 3. Ignore clicks inside the device player body (controls, progress bar, screen, The One card, etc.)
+            if (elTarget && elTarget.closest && elTarget.closest('#player-pill, .device-body, .studio-hud, .the-one-card')) {
                 return;
             }
 
@@ -416,7 +447,7 @@
                     var el = path[i];
                     if (!el || typeof el.getAttribute !== 'function') continue;
                     if (el === panel || el.id === 'device-panel') return;
-                    if (el === deviceBody || el.id === 'player-pill' || (el.classList && el.classList.contains('device-body'))) return;
+                    if (el === deviceBody || el.id === 'player-pill' || (el.classList && (el.classList.contains('device-body') || el.classList.contains('the-one-card')))) return;
                     if (el === hamburgerBtn || el.id === 'hamburger-button') return;
                     if (el.id === 'add-songs-modal' || (el.classList && el.classList.contains('modal-overlay'))) return;
                 }
@@ -544,7 +575,7 @@
 
         function fitDevice() {
             if (!playerContainer || !deviceBody) return;
-            if (document.body.classList.contains('is-3d-active')) {
+            if (document.body.classList.contains('is-3d-active') || document.body.classList.contains('is-the-one-active')) {
                 playerContainer.style.setProperty('--dv-zoom', '1');
                 return;
             }
@@ -560,7 +591,11 @@
         }
 
         window.addEventListener('healers:3dmodechange', function (e) {
-            if (!e.detail || !e.detail.active) {
+            var isTheOne = Boolean(
+                (e.detail && e.detail.mode === 'the-one') ||
+                document.body.classList.contains('is-the-one-active')
+            );
+            if ((!e.detail || !e.detail.active) && !isTheOne) {
                 fitDevice();
             } else if (playerContainer) {
                 playerContainer.style.setProperty('--dv-zoom', '1');

@@ -227,6 +227,7 @@ function createDeviceMenuHarness({ hostMock } = {}) {
     const elListeners = {};
     const children = [];
 
+    const styleProps = {};
     const el = {
       tagName: String(tagName).toUpperCase(),
       id,
@@ -237,7 +238,11 @@ function createDeviceMenuHarness({ hostMock } = {}) {
       children,
       dataset: {},
       offsetHeight: 600,
-      style: { setProperty: () => {} },
+      style: {
+        _props: styleProps,
+        setProperty: (k, v) => { styleProps[k] = String(v); },
+        getPropertyValue: (k) => styleProps[k] || ''
+      },
       set className(val) {
         classes.clear();
         String(val || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
@@ -271,6 +276,9 @@ function createDeviceMenuHarness({ hostMock } = {}) {
         elListeners[type] = elListeners[type] || [];
         elListeners[type].push(fn);
       },
+      dispatchEvent: (ev) => {
+        for (const fn of (elListeners[ev.type] || []).slice()) fn(ev);
+      },
       focus: () => { el.isFocused = true; },
       click: () => {
         for (const fn of (elListeners.click || []).slice()) {
@@ -301,7 +309,7 @@ function createDeviceMenuHarness({ hostMock } = {}) {
       closest: (selector) => {
         let curr = el;
         while (curr) {
-          if (selector.includes('#' + curr.id)) return curr;
+          if (curr.id && selector.includes('#' + curr.id)) return curr;
           for (const c of curr.className.split(/\s+/)) {
             if (c && selector.includes('.' + c)) return curr;
           }
@@ -465,6 +473,8 @@ function createDeviceMenuHarness({ hostMock } = {}) {
   return {
     mockWindow,
     mockDoc,
+    body,
+    playerContainer,
     panel,
     hamburgerBtn,
     settingsView,
@@ -503,7 +513,7 @@ function createDeviceMenuHarness({ hostMock } = {}) {
   };
 }
 
-test('device-menu: 3-option Settings selector (Basic / Black / Retro Console) syncs modes, camera controls, and typed failures', () => {
+test('device-menu: 4-option Settings selector (Basic / Black / Retro Console / The One) syncs modes, WebGL failure immunity, camera controls, and typed failures', () => {
   const modeRequests = [];
   let flipCalls = 0;
   let resetCalls = 0;
@@ -526,7 +536,8 @@ test('device-menu: 3-option Settings selector (Basic / Black / Retro Console) sy
 
   const h = createDeviceMenuHarness({ hostMock });
   const modeBtns = h.settingsView.querySelectorAll('[data-player-mode]');
-  assert.strictEqual(modeBtns.length, 3);
+  assert.strictEqual(modeBtns.length, 4);
+  assert.deepStrictEqual(modeBtns.map((b) => b.textContent), ['Basic', 'Black', 'Retro Console', 'The One']);
   const byMode = Object.fromEntries(modeBtns.map((b) => [b.getAttribute('data-player-mode'), b]));
 
   const findById = (node, targetId) => {
@@ -537,6 +548,7 @@ test('device-menu: 3-option Settings selector (Basic / Black / Retro Console) sy
     }
     return null;
   };
+  const modeGroup = findById(h.settingsView, 'player-mode-selector');
   const statusEl = findById(h.settingsView, 'mode-3d-status');
   const viewRow = findById(h.settingsView, 'settings-3d-view-row');
   const flipBtn = findById(h.settingsView, 'settings-flip-btn');
@@ -546,20 +558,45 @@ test('device-menu: 3-option Settings selector (Basic / Black / Retro Console) sy
   assert.strictEqual(byMode['2d'].getAttribute('aria-checked'), 'false');
   assert.strictEqual(byMode['3d'].getAttribute('aria-checked'), 'true');
   assert.strictEqual(byMode['retro'].getAttribute('aria-checked'), 'false');
+  assert.strictEqual(byMode['the-one'].getAttribute('aria-checked'), 'false');
   assert.strictEqual(viewRow.hidden, false);
   assert.strictEqual(statusEl.textContent, 'Black 3D player active');
 
-  // Clicking Basic, Retro Console, and Black calls host.setMode without disturbing panel or Songs
+  // Clicking Basic, Retro Console, The One, and Black calls host.setMode without disturbing panel or Songs
   byMode['2d'].click();
   byMode['retro'].click();
+  byMode['the-one'].click();
   byMode['3d'].click();
-  assert.deepStrictEqual(modeRequests, ['2d', 'retro', '3d']);
+  assert.deepStrictEqual(modeRequests, ['2d', 'retro', 'the-one', '3d']);
   assert.strictEqual(h.getSongsRenderCount(), 0);
+
+  // Keyboard arrow navigation cycles enabled radio options cleanly
+  let arrowPrevented = false;
+  modeGroup.dispatchEvent({
+    type: 'keydown',
+    key: 'ArrowRight',
+    target: byMode['retro'],
+    preventDefault: () => { arrowPrevented = true; }
+  });
+  assert.strictEqual(arrowPrevented, true);
+  assert.strictEqual(byMode['the-one'].isFocused, true);
+  assert.strictEqual(modeRequests.at(-1), 'the-one');
+
+  // Sync when The One becomes active: 3D Camera controls hidden, only The One checked
+  hostState = { mode: 'the-one', active: false, webglFailed: false, failureInfo: { category: null } };
+  h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: false, mode: 'the-one', variant: 'the-one', webglFailed: false } });
+  assert.strictEqual(byMode['the-one'].getAttribute('aria-checked'), 'true');
+  assert.strictEqual(byMode['2d'].getAttribute('aria-checked'), 'false');
+  assert.strictEqual(byMode['3d'].getAttribute('aria-checked'), 'false');
+  assert.strictEqual(byMode['retro'].getAttribute('aria-checked'), 'false');
+  assert.strictEqual(viewRow.hidden, true);
+  assert.strictEqual(statusEl.textContent, 'The One player active');
 
   // Sync when Retro Console becomes active: 3D Camera controls remain visible
   hostState = { mode: 'retro', active: true, webglFailed: false, failureInfo: { category: null } };
   h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: true, mode: 'retro', webglFailed: false } });
   assert.strictEqual(byMode['retro'].getAttribute('aria-checked'), 'true');
+  assert.strictEqual(byMode['the-one'].getAttribute('aria-checked'), 'false');
   assert.strictEqual(byMode['3d'].getAttribute('aria-checked'), 'false');
   assert.strictEqual(viewRow.hidden, false);
   assert.strictEqual(statusEl.textContent, 'Retro Console 3D active');
@@ -569,12 +606,22 @@ test('device-menu: 3-option Settings selector (Basic / Black / Retro Console) sy
   assert.strictEqual(flipCalls, 1);
   assert.strictEqual(resetCalls, 1);
 
-  // Non-WebGL load failure (retro_load_failed): keeps 3D choices retryable (disabled === false)
+  // Non-WebGL load failure (retro_load_failed & the_one_load_failed): keep all choices retryable and reflect actual active mode
   hostState = { mode: '3d', active: true, webglFailed: false, failureInfo: { category: 'retro_load_failed', retryable: true } };
   h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: true, mode: '3d', webglFailed: false, failureCategory: 'retro_load_failed' } });
+  assert.strictEqual(byMode['3d'].getAttribute('aria-checked'), 'true');
+  assert.strictEqual(byMode['retro'].getAttribute('aria-checked'), 'false');
   assert.strictEqual(byMode['3d'].disabled, false);
   assert.strictEqual(byMode['retro'].disabled, false);
+  assert.strictEqual(byMode['the-one'].disabled, false);
   assert.strictEqual(statusEl.textContent, 'Could not load Retro Console — try again');
+
+  hostState = { mode: '3d', active: true, webglFailed: false, failureInfo: { category: 'the_one_load_failed', retryable: true } };
+  h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: true, mode: '3d', webglFailed: false, failureCategory: 'the_one_load_failed' } });
+  assert.strictEqual(byMode['3d'].getAttribute('aria-checked'), 'true');
+  assert.strictEqual(byMode['the-one'].getAttribute('aria-checked'), 'false');
+  assert.strictEqual(byMode['the-one'].disabled, false);
+  assert.strictEqual(statusEl.textContent, 'Could not load The One — try again');
 
   // Sync to Basic 2D (no WebGL failure): viewRow hidden, all modes enabled
   hostState = { mode: '2d', active: false, webglFailed: false, failureInfo: { category: null } };
@@ -582,17 +629,106 @@ test('device-menu: 3-option Settings selector (Basic / Black / Retro Console) sy
   assert.strictEqual(byMode['2d'].getAttribute('aria-checked'), 'true');
   assert.strictEqual(byMode['3d'].disabled, false);
   assert.strictEqual(byMode['retro'].disabled, false);
+  assert.strictEqual(byMode['the-one'].disabled, false);
   assert.strictEqual(viewRow.hidden, true);
   assert.strictEqual(statusEl.textContent, 'Basic 2D view active');
 
-  // Confirmed WebGL failure: disables Black and Retro Console only
+  // Confirmed WebGL failure: disables Black and Retro Console only; keeps Basic and The One enabled
   hostState = { mode: '2d', active: false, webglFailed: true, failureInfo: { category: 'webgl_unavailable', retryable: false } };
   h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: false, mode: '2d', webglFailed: true, failureCategory: 'webgl_unavailable' } });
   assert.strictEqual(byMode['2d'].disabled, false);
+  assert.strictEqual(byMode['the-one'].disabled, false);
   assert.strictEqual(byMode['3d'].disabled, true);
   assert.strictEqual(byMode['retro'].disabled, true);
   assert.strictEqual(viewRow.hidden, true);
   assert.strictEqual(statusEl.textContent, 'WebGL unavailable — Basic 2D active');
+
+  // Switching to The One while WebGL is unavailable keeps 3D disabled, The One checked, and reports status cleanly
+  hostState = { mode: 'the-one', active: false, webglFailed: true, failureInfo: { category: 'webgl_unavailable', retryable: false } };
+  h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: false, mode: 'the-one', webglFailed: true } });
+  assert.strictEqual(byMode['the-one'].getAttribute('aria-checked'), 'true');
+  assert.strictEqual(byMode['2d'].disabled, false);
+  assert.strictEqual(byMode['the-one'].disabled, false);
+  assert.strictEqual(byMode['3d'].disabled, true);
+  assert.strictEqual(byMode['retro'].disabled, true);
+  assert.strictEqual(viewRow.hidden, true);
+  assert.strictEqual(statusEl.textContent, 'WebGL unavailable — The One active');
+
+  // Keyboard navigation skips disabled 3D choices when WebGL is unavailable ('the-one' <-> '2d')
+  modeRequests.length = 0;
+  modeGroup.dispatchEvent({
+    type: 'keydown',
+    key: 'ArrowLeft',
+    target: byMode['the-one'],
+    preventDefault: () => {}
+  });
+  assert.strictEqual(byMode['2d'].isFocused, true);
+  assert.strictEqual(modeRequests.at(-1), '2d');
+
+  modeGroup.dispatchEvent({
+    type: 'keydown',
+    key: 'ArrowRight',
+    target: byMode['2d'],
+    preventDefault: () => {}
+  });
+  assert.strictEqual(byMode['the-one'].isFocused, true);
+  assert.strictEqual(modeRequests.at(-1), 'the-one');
+});
+
+test('device-menu & css: The One fitDevice zoom exemption, .the-one-card outside-click protection, and light/frosted shell CSS', () => {
+  const h = createDeviceMenuHarness();
+
+  // 1. Open panel via hamburger, then verify clicks inside .the-one-card preserve panel open while stage background closes it
+  h.dispatchDocClick(h.hamburgerBtn);
+  assert.strictEqual(h.panel.classList.contains('is-open'), true);
+
+  const stage = h.mockDoc.createElement('div');
+  stage.id = 'player-the-one-stage';
+  stage.className = 'player-the-one-stage';
+  const card = h.mockDoc.createElement('div');
+  card.className = 'the-one-card';
+  const playBtn = h.mockDoc.createElement('button');
+  playBtn.className = 'the-one-play-btn';
+  card.appendChild(playBtn);
+  stage.appendChild(card);
+  h.playerContainer.appendChild(stage);
+
+  h.dispatchDocClick(playBtn);
+  assert.strictEqual(h.panel.classList.contains('is-open'), true, 'Clicks inside .the-one-card must not dismiss open panel');
+
+  // Click on studio background outside .the-one-card dismisses panel cleanly
+  h.dispatchDocClick(stage);
+  assert.strictEqual(h.panel.classList.contains('is-open'), false, 'Clicks outside .the-one-card on studio backdrop must dismiss panel');
+
+  // 2. fitDevice() skips --dv-zoom scaling when is-the-one-active is set and restores zoom in Basic 2D
+  h.mockWindow.innerHeight = 420; // small viewport height that would shrink Basic 2D (--dv-zoom < 1)
+  h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: false, mode: '2d' } });
+  const basicZoom = Number(h.playerContainer.style.getPropertyValue('--dv-zoom'));
+  assert.ok(basicZoom > 0 && basicZoom < 1, `Expected scaled zoom < 1 in Basic 2D, got ${basicZoom}`);
+
+  h.body.classList.add('is-the-one-active');
+  h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: false, mode: 'the-one' } });
+  assert.strictEqual(h.playerContainer.style.getPropertyValue('--dv-zoom'), '1', 'The One mode must keep --dv-zoom at 1');
+
+  h.body.classList.remove('is-the-one-active');
+  h.mockWindow.dispatchEvent({ type: 'healers:3dmodechange', detail: { active: false, mode: '2d' } });
+  assert.strictEqual(Number(h.playerContainer.style.getPropertyValue('--dv-zoom')), basicZoom);
+
+  // 3. Static CSS verification for Phase 2 light/frosted shell, selector 2x2 narrow / 4-col desktop layout, and dark isolation
+  const css = fs.readFileSync('css/device.css', 'utf8');
+  assert.match(css, /body\.device-ui\.is-the-one-active\s*\{[\s\S]*background:\s*#CFD1D4/);
+  assert.match(css, /body\.device-ui\.is-the-one-active\s+\.player-the-one-stage\s*\{/);
+  assert.match(css, /body\.device-ui\.is-the-one-active\s+\.top-volume-container\s*\{/);
+  assert.match(css, /body\.device-ui\.is-the-one-active\s+\.device-round-btn/);
+  assert.match(css, /body\.device-ui\.is-the-one-active\s+\.device-panel-inner\s*\{/);
+  assert.match(css, /body\.device-ui\.is-the-one-active\s+\.search-header\s*\{/);
+  assert.match(css, /body\.device-ui\.is-the-one-active\s+\.search-body\s*\{/);
+  assert.match(css, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(css, /@media\s*\(min-width:\s*1180px\)\s*\{[\s\S]*\.device-mode-selector\s*\{[\s\S]*0\.78fr[\s\S]*1\.44fr/);
+  assert.match(css, /@media\s*\(max-width:\s*360px\)\s*\{[\s\S]*\.device-mode-selector\s*\{[\s\S]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  // Ensure existing dark/retro shell rules remain intact
+  assert.match(css, /body\.device-ui\.is-3d-active\[data-player-variant="retro"\]\s+\.device-panel-inner/);
+  assert.match(css, /body\.device-ui\s+\.device-body[\s\S]*--dv-body/);
 });
 
 test('device-menu: HealersDeviceMenu.openTab opens Playlists/Artists cleanly, closes Queue once, and preserves Songs/Settings tabs', () => {

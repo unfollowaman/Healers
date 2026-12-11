@@ -73,6 +73,7 @@ test('build check - all serverless and client ES modules import and resolve clea
     '../js/drop-physics.js',
     '../js/device-3d.js',
     '../js/healers-console.js',
+    '../js/healers-the-one.js',
     '../js/search.js',
     '../api/_lib/utils.js',
     '../api/_lib/catalogStore.js',
@@ -90,28 +91,50 @@ test('build check - all serverless and client ES modules import and resolve clea
 });
 
 test('build check - production branding uses Healers and excludes Auralis', () => {
-  const files = ['index.html', 'js/device-3d.js', 'js/healers-console.js', 'js/app.js', 'js/device-menu.js', 'css/device.css'];
+  const files = ['index.html', 'js/device-3d.js', 'js/healers-console.js', 'js/healers-the-one.js', 'js/app.js', 'js/device-menu.js', 'css/device.css'];
   for (const relPath of files) {
     const content = fs.readFileSync(relPath, 'utf8');
     assert.strictEqual(/auralis/i.test(content), false, `${relPath} must not contain Auralis branding`);
   }
 });
 
-test('build check - Retro Console lazy loading, single audio/visualizer DOM, and deprecated symbol exclusion', () => {
+test('build check - Retro Console & The One lazy loading, single audio/visualizer DOM, and CSS/asset integrity', () => {
   const html = fs.readFileSync('index.html', 'utf8');
   assert.match(html, /https:\/\/cdn\.jsdelivr\.net\/npm\/three@0\.168\.0\/build\/three\.module\.js/);
   assert.strictEqual((html.match(/src=["']\/js\/device-3d\.js["']/g) || []).length, 1, 'device-3d.js must be loaded once');
   assert.strictEqual(/src=["']\/js\/healers-console\.js["']/.test(html), false, 'healers-console.js must be dynamically imported, not statically script-loaded');
+  assert.strictEqual(/src=["']\/js\/healers-the-one\.js["']/.test(html), false, 'healers-the-one.js must be dynamically imported, not statically script-loaded');
   assert.strictEqual((html.match(/id=["']audio-player["']/g) || []).length, 1);
   assert.strictEqual((html.match(/id=["']crt-screen["']/g) || []).length, 1);
+  assert.strictEqual((html.match(/id=["']player-the-one-stage["']/g) || []).length, 1);
+  assert.strictEqual((html.match(/id=["']the-one-host["']/g) || []).length, 1);
   assert.strictEqual((html.match(/id=["']hud-now-playing["']/g) || []).length, 1);
   assert.strictEqual((html.match(/id=["']hud-now-title["']/g) || []).length, 1);
   assert.strictEqual((html.match(/id=["']hud-now-artist["']/g) || []).length, 1);
 
+  assert.ok(fs.existsSync('js/healers-the-one.js') && fs.statSync('js/healers-the-one.js').size > 0);
   const device3dSrc = fs.readFileSync('js/device-3d.js', 'utf8');
   assert.match(device3dSrc, /import\(['"]\.\/healers-console\.js['"]\)/);
+  assert.match(device3dSrc, /import\(['"]\.\/healers-the-one\.js['"]\)/);
 
-  const prodFiles = ['index.html', 'css/device.css', 'js/app.js', 'js/device-3d.js', 'js/device-menu.js', 'js/healers-console.js'];
+  const theOneCode = fs.readFileSync('js/healers-the-one.js', 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
+  assert.strictEqual(/from\s+['"]three|import\(['"]three|webgl|new\s+Audio\b|<audio|createAnalyser/i.test(theOneCode), false);
+
+  const deviceCss = fs.readFileSync('css/device.css', 'utf8');
+  for (const selector of [
+    '.player-the-one-stage',
+    '.the-one-card',
+    '.the-one-artwork',
+    '.the-one-scrim',
+    '.the-one-scrubber',
+    '.the-one-controls'
+  ]) {
+    assert.ok(deviceCss.includes(`body.device-ui.is-the-one-active ${selector}`), `css/device.css must scope ${selector} under body.device-ui.is-the-one-active`);
+  }
+
+  const prodFiles = ['index.html', 'css/device.css', 'js/app.js', 'js/device-3d.js', 'js/device-menu.js', 'js/healers-console.js', 'js/healers-the-one.js'];
   for (const relPath of prodFiles) {
     const content = fs.readFileSync(relPath, 'utf8');
     assert.strictEqual(/\b(?:DotMatrixVisualizer|bootstrapPrototype|seekDial|onSecondaryControl|toggle-3d-mode-btn)\b/.test(content), false, `${relPath} must not reference deprecated or prototype-only symbols`);

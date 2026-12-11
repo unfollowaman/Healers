@@ -355,6 +355,7 @@ export function getPlayerSnapshot() {
         track: {
             id: song ? (song.file_unique_id || song.file_id || '') : '',
             fileId: song?.file_id || '',
+            coverFileId: song?.coverFileId || null,
             title: song ? (song.title || 'Untitled') : (elements.nowTitle?.textContent || 'No Song Loaded'),
             artist: song ? (song.performer || 'Unknown Artist') : (elements.nowArtist?.textContent || 'Ready to play'),
             duration: song?.duration || duration || 0
