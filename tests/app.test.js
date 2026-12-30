@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds, syncNextIndex, warmTrack, maybePreloadNextTrack, clearTrackPreload, setPreloadAudioForTest, resetPreloadForTest } from '../js/app.js';
+import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds, syncNextIndex, warmTrack, maybePreloadNextTrack, clearTrackPreload, setPreloadAudioForTest, resetPreloadForTest, setAudioCacheForTest } from '../js/app.js';
 import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime, normalizePlayerMode } from '../js/device-3d.js';
 import { HealersConsole } from '../js/healers-console.js';
 
@@ -4863,4 +4863,110 @@ test('loadSongs warms initial track metadata when audio and document are availab
   assert.strictEqual(createdAudio.preload, 'metadata');
   assert.strictEqual(createdAudio.muted, true);
   assert.strictEqual(createdAudio.src, '/api/stream?file_id=newest_track_2');
+});
+
+test('startSong uses cached Blob URLs synchronously, aborts background caching on uncached switch, and caches buffered current+next tracks', async (t) => {
+  const prevAudio = elements.audio;
+  const prevPlayButton = elements.playButton;
+  const prevNowTitle = elements.nowTitle;
+  const prevNowArtist = elements.nowArtist;
+  const prevTotalTime = elements.totalTime;
+  const prevCurrentTime = elements.currentTime;
+  const prevAlbumArt = elements.albumArtPlaceholder;
+
+  const events = [];
+  const memMap = new Map([['u_cached', 'blob:mem/u_cached']]);
+  let activeUrl = null;
+  const mockCache = {
+    isPersistentSupported: () => true,
+    getMemoryPlaybackUrl: (song) => memMap.get(song.file_unique_id || song.file_id) || null,
+    resolvePlaybackUrl: async (song) => {
+      const key = song.file_unique_id || song.file_id;
+      if (key === 'u_disk') return { url: 'blob:disk/u_disk', source: 'cache' };
+      return { url: `/api/stream?file_id=${encodeURIComponent(song.file_id)}`, source: 'network' };
+    },
+    promotePersistentToMemory: async () => null,
+    cacheSong: async (song) => {
+      events.push(`cache:${song.file_unique_id}`);
+      return true;
+    },
+    abortBackgroundCaching: () => {
+      events.push('abort_bg');
+    },
+    syncPinnedSongs: async () => ({ cached: 0, total: 0 }),
+    setActivePlaybackUrl: (url) => {
+      activeUrl = url;
+      events.push(`active:${url}`);
+    }
+  };
+
+  t.after(() => {
+    setAudioCacheForTest(null);
+    resetPreloadForTest();
+    elements.audio = prevAudio;
+    elements.playButton = prevPlayButton;
+    elements.nowTitle = prevNowTitle;
+    elements.nowArtist = prevNowArtist;
+    elements.totalTime = prevTotalTime;
+    elements.currentTime = prevCurrentTime;
+    elements.albumArtPlaceholder = prevAlbumArt;
+    state.songs = [];
+    state.currentIndex = -1;
+    state.nextIndex = -1;
+    state.isShuffle = false;
+    state.repeatMode = 'off';
+  });
+
+  setAudioCacheForTest(mockCache);
+  const mockAudio = {
+    src: '',
+    paused: false,
+    ended: false,
+    currentTime: 0,
+    duration: 180,
+    readyState: 4,
+    getAttribute(k) { return k === 'src' ? this.src || null : null; },
+    async play() { this.paused = false; }
+  };
+  elements.audio = mockAudio;
+  elements.playButton = { setAttribute: () => {} };
+  elements.nowTitle = { textContent: '' };
+  elements.nowArtist = { textContent: '' };
+  elements.totalTime = { textContent: '' };
+  elements.currentTime = { textContent: '' };
+  elements.albumArtPlaceholder = { innerHTML: '', style: {}, classList: { add: () => {}, remove: () => {} } };
+
+  state.songs = [
+    { file_id: 'f_mem', file_unique_id: 'u_cached', title: 'Mem Song', performer: 'A', duration: 180 },
+    { file_id: 'f_disk', file_unique_id: 'u_disk', title: 'Disk Song', performer: 'B', duration: 180 },
+    { file_id: 'f_net', file_unique_id: 'u_net', title: 'Net Song', performer: 'C', duration: 180 }
+  ];
+  state.isShuffle = false;
+  state.repeatMode = 'off';
+
+  // 1. L1 memory hit plays blob URL without aborting background caching
+  await playerActions.startSong(0);
+  assert.strictEqual(mockAudio.src, 'blob:mem/u_cached');
+  assert.strictEqual(activeUrl, 'blob:mem/u_cached');
+  assert.strictEqual(events.includes('abort_bg'), false);
+
+  // 2. Buffered active track triggers caching for current + next track
+  events.length = 0;
+  assert.strictEqual(maybePreloadNextTrack(), true);
+  await Promise.resolve();
+  assert.deepStrictEqual(events, ['cache:u_cached', 'cache:u_disk']);
+
+  // 3. L2 Cache API hit resolves to blob:disk URL without aborting background downloads
+  events.length = 0;
+  await playerActions.startSong(1);
+  assert.strictEqual(mockAudio.src, 'blob:disk/u_disk');
+  assert.strictEqual(activeUrl, 'blob:disk/u_disk');
+  assert.strictEqual(events.includes('abort_bg'), false);
+
+  // 4. Uncached network stream aborts background caching and clears active blob URL
+  events.length = 0;
+  await playerActions.startSong(2);
+  assert.strictEqual(mockAudio.src, '/api/stream?file_id=f_net');
+  assert.strictEqual(activeUrl, null);
+  assert.strictEqual(events[0], 'abort_bg');
 });
