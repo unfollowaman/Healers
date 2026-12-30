@@ -5,6 +5,27 @@ const TELEGRAM_API_BASE = 'https://api.telegram.org/bot';
 const TELEGRAM_FILE_BASE = 'https://api.telegram.org/file/bot';
 const DEFAULT_FILE_CACHE_TTL_MS = 45 * 60 * 1000; // 45 min (< Telegram's ~1h file_path lifetime)
 const MAX_FILE_CACHE_ENTRIES = 500;
+export const DEFAULT_API_TIMEOUT_MS = 8000;
+export const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000;
+
+// Node 18 globalAgent defaults keepAlive to false; reuse TCP/TLS connections on warm instances.
+export const telegramHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30000,
+  maxSockets: 32,
+  maxFreeSockets: 8
+});
+
+export function createTimeoutSignal(timeoutMs) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
+export function isTimeoutError(error) {
+  return Boolean(error && (error.name === 'TimeoutError' || error.name === 'AbortError'));
+}
 
 const filePathCache = new Map();
 const inFlightResolutions = new Map();
@@ -82,22 +103,114 @@ function proxyTelegramFile({
   token,
   filePath,
   range,
+  req = null,
   allowStaleRetry = false,
   httpsRequest = https.request,
+  agent = telegramHttpsAgent,
+  timeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
   buildHeaders
 }, res) {
   return new Promise((resolve, reject) => {
     const fileUrl = new URL(`${TELEGRAM_FILE_BASE}${token}/${filePath}`);
-    const request = httpsRequest(fileUrl, {
+    let settled = false;
+    let upstreamResponse = null;
+    let request = null;
+
+    const onTimeout = () => {
+      if (settled) return;
+      const error = new Error('Upstream Telegram file request timed out.');
+      error.statusCode = 504;
+      settled = true;
+      cleanupListeners();
+      if (upstreamResponse && typeof upstreamResponse.destroy === 'function') {
+        upstreamResponse.destroy();
+      }
+      if (request && typeof request.destroy === 'function') {
+        request.destroy();
+      }
+      reject(error);
+    };
+
+    const cleanupListeners = () => {
+      if (res && typeof res.removeListener === 'function') {
+        res.removeListener('close', onClientDisconnect);
+      }
+      if (req && typeof req.removeListener === 'function') {
+        req.removeListener('aborted', onClientDisconnect);
+      }
+      if (request && typeof request.setTimeout === 'function') {
+        request.setTimeout(0);
+      }
+      if (request && typeof request.removeListener === 'function') {
+        request.removeListener('timeout', onTimeout);
+      }
+    };
+
+    const finishResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve(value);
+    };
+
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      reject(err);
+    };
+
+    const onClientDisconnect = () => {
+      if (settled || res?.writableEnded || res?.ended) return;
+      settled = true;
+      cleanupListeners();
+      if (upstreamResponse && typeof upstreamResponse.destroy === 'function') {
+        upstreamResponse.destroy();
+      }
+      if (request && typeof request.destroy === 'function') {
+        request.destroy();
+      }
+      resolve({ stale: false, aborted: true });
+    };
+
+    if (res && typeof res.on === 'function') {
+      res.on('close', onClientDisconnect);
+    }
+    if (req && typeof req.on === 'function') {
+      req.on('aborted', onClientDisconnect);
+    }
+
+    request = httpsRequest(fileUrl, {
       method: 'GET',
+      agent,
+      timeout: timeoutMs,
       headers: range ? { Range: range } : undefined
     }, (telegramResponse) => {
+      if (settled) {
+        if (typeof telegramResponse.destroy === 'function') {
+          telegramResponse.destroy();
+        }
+        return;
+      }
+
+      upstreamResponse = telegramResponse;
       const statusCode = telegramResponse.statusCode || 200;
+
       if (allowStaleRetry && (statusCode === 403 || statusCode === 404)) {
         if (typeof telegramResponse.resume === 'function') {
           telegramResponse.resume();
         }
-        resolve({ stale: true });
+        finishResolve({ stale: true });
+        return;
+      }
+
+      if (statusCode >= 400) {
+        if (typeof telegramResponse.resume === 'function') {
+          telegramResponse.resume();
+        }
+        const error = new Error(`Upstream Telegram file request failed with status ${statusCode}.`);
+        error.statusCode = statusCode >= 500 ? 502 : statusCode;
+        finishReject(error);
         return;
       }
 
@@ -106,12 +219,22 @@ function proxyTelegramFile({
       delete headers['content-security-policy'];
 
       res.writeHead(statusCode, headers);
-      telegramResponse.on('error', reject);
+      telegramResponse.on('error', (err) => {
+        if (!settled) finishReject(err);
+      });
       telegramResponse.pipe(res);
-      telegramResponse.on('end', () => resolve({ stale: false }));
+      telegramResponse.on('end', () => finishResolve({ stale: false }));
     });
 
-    request.on('error', reject);
+    if (request && typeof request.setTimeout === 'function' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      request.setTimeout(timeoutMs);
+    }
+    if (request && typeof request.on === 'function') {
+      request.once('timeout', onTimeout);
+      request.on('error', (err) => {
+        if (!settled) finishReject(err);
+      });
+    }
     request.end();
   });
 }
@@ -127,17 +250,27 @@ export async function streamTelegramWithRetry({
   fromCache,
   fetcher,
   range,
+  req = null,
   httpsRequest = https.request,
+  agent = telegramHttpsAgent,
+  timeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
   buildHeaders
 }, res) {
   const result = await proxyTelegramFile({
     token,
     filePath: initialFile.file_path,
     range,
+    req,
     allowStaleRetry: fromCache,
     httpsRequest,
+    agent,
+    timeoutMs,
     buildHeaders
   }, res);
+
+  if (result?.aborted) {
+    return;
+  }
 
   if (result?.stale) {
     evictTelegramFile(token, fileId);
@@ -146,14 +279,17 @@ export async function streamTelegramWithRetry({
       token,
       filePath: refreshedFile.file_path,
       range,
+      req,
       allowStaleRetry: false,
       httpsRequest,
+      agent,
+      timeoutMs,
       buildHeaders
     }, res);
   }
 }
 
-export async function telegramRequest(token, method, params = {}) {
+export async function telegramRequest(token, method, params = {}, options = {}) {
   const url = new URL(`${TELEGRAM_API_BASE}${token}/${method}`);
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null && value !== '') {
@@ -161,11 +297,25 @@ export async function telegramRequest(token, method, params = {}) {
     }
   }
 
-  const response = await fetch(url, {
-    headers: {
-      Accept: 'application/json'
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_API_TIMEOUT_MS;
+  const signal = createTimeoutSignal(timeoutMs);
+
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        Accept: 'application/json'
+      },
+      ...(signal ? { signal } : {})
+    });
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      const timeoutError = new Error('Telegram API request timed out.');
+      timeoutError.statusCode = 504;
+      throw timeoutError;
     }
-  });
+    throw error;
+  }
 
   const body = await response.json().catch(() => null);
   if (!response.ok || !body?.ok) {

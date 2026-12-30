@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { PassThrough } from 'node:stream';
 import handler from '../api/cover.js';
-import { clearTelegramFileCache } from '../api/_lib/telegram.js';
+import { clearTelegramFileCache, telegramHttpsAgent } from '../api/_lib/telegram.js';
 
 function createMockRes() {
   const res = new PassThrough();
@@ -221,4 +221,41 @@ test('cover handler - caches file_path across HEAD/GET and refreshes on stale 40
   assert.strictEqual(retryRes.statusCode, 200);
   assert.strictEqual(retryRes.headers['content-type'], 'image/png');
   assert.strictEqual(retryRes.getBufferedBody(), 'img-bytes');
+});
+
+test('cover handler - uses keepAlive agent and maps upstream >=500 error to 502', async (t) => {
+  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+  const originalFetch = globalThis.fetch;
+  let capturedAgent = null;
+
+  t.after(() => {
+    clearTelegramFileCache();
+    process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    globalThis.fetch = originalFetch;
+  });
+
+  process.env.TELEGRAM_BOT_TOKEN = 'cover_upstream_token';
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      result: {
+        file_id: 'cover_err_123456',
+        file_path: 'thumbnails/err.jpg'
+      }
+    })
+  });
+
+  const mockHttpsRequest = createMockHttpsRequest((_url, options) => {
+    capturedAgent = options.agent;
+    return { statusCode: 500, headers: {}, body: 'error' };
+  });
+
+  const res = createMockRes();
+  await handler({ method: 'GET', query: { file_id: 'cover_err_123456' } }, res, { httpsRequest: mockHttpsRequest });
+  assert.strictEqual(capturedAgent, telegramHttpsAgent);
+  assert.strictEqual(capturedAgent.keepAlive, true);
+  assert.strictEqual(res.statusCode, 502);
+  assert.match(res.body.error, /status 500/);
 });

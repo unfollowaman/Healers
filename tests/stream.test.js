@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { PassThrough } from 'node:stream';
 import handler, { validateFileId, getTelegramFile } from '../api/stream.js';
-import { clearTelegramFileCache, getCachedTelegramFile } from '../api/_lib/telegram.js';
+import { clearTelegramFileCache, getCachedTelegramFile, telegramHttpsAgent } from '../api/_lib/telegram.js';
 
 function createMockStreamRes() {
   const res = new PassThrough();
@@ -448,4 +448,170 @@ test('getCachedTelegramFile - enforces TTL expiration and LRU maxEntries evictio
   fakeNow += 600;
   const expiredB = await getCachedTelegramFile('t', 'file_b_12345', fetcher('b'), { ttlMs: 500, maxEntries: 2, now: () => fakeNow });
   assert.strictEqual(expiredB.fromCache, false);
+});
+
+test('stream handler - uses persistent keepAlive https.Agent and rejects upstream >=400 errors before writing audio headers', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+  let capturedOptions = null;
+
+  t.after(() => {
+    clearTelegramFileCache();
+    globalThis.fetch = originalFetch;
+    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+  });
+
+  process.env.TELEGRAM_BOT_TOKEN = 'upstream_status_token';
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      result: {
+        file_id: 'upstream_err_12345',
+        file_path: 'music/broken.mp3',
+        file_size: 1024
+      }
+    })
+  });
+
+  const mockHttpsRequest = createMockHttpsRequest((_url, options) => {
+    capturedOptions = options;
+    return { statusCode: 503, headers: { 'content-type': 'text/html' }, body: '<html>Unavailable</html>' };
+  });
+
+  const res = createMockStreamRes();
+  await handler({ method: 'GET', query: { file_id: 'upstream_err_12345' }, headers: {} }, res, { httpsRequest: mockHttpsRequest });
+
+  assert.strictEqual(capturedOptions.agent, telegramHttpsAgent);
+  assert.strictEqual(capturedOptions.agent.keepAlive, true);
+  assert.strictEqual(res.statusCode, 502);
+  assert.strictEqual(res.headers['content-type'], undefined);
+  assert.match(res.body.error, /status 503/);
+});
+
+test('stream handler - aborts upstream request and response on premature client disconnect', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+
+  t.after(() => {
+    clearTelegramFileCache();
+    globalThis.fetch = originalFetch;
+    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+  });
+
+  process.env.TELEGRAM_BOT_TOKEN = 'disconnect_token';
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      result: {
+        file_id: 'disconnect_track_123',
+        file_path: 'music/long.mp3'
+      }
+    })
+  });
+
+  let upstreamReqDestroyed = false;
+  let upstreamResDestroyed = false;
+
+  const hangingHttpsRequest = (_url, _options, cb) => {
+    const req = new PassThrough();
+    req.destroy = () => { upstreamReqDestroyed = true; };
+    req.end = () => {
+      const upstream = new PassThrough();
+      upstream.statusCode = 200;
+      upstream.headers = { 'content-type': 'audio/mpeg' };
+      const origDestroy = upstream.destroy.bind(upstream);
+      upstream.destroy = () => {
+        upstreamResDestroyed = true;
+        return origDestroy();
+      };
+      queueMicrotask(() => {
+        cb(upstream);
+        upstream.write('first-chunk');
+      });
+    };
+    return req;
+  };
+
+  const res = createMockStreamRes();
+  const handlerPromise = handler(
+    { method: 'GET', query: { file_id: 'disconnect_track_123' }, headers: {} },
+    res,
+    { httpsRequest: hangingHttpsRequest }
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  res.emit('close');
+  await handlerPromise;
+
+  assert.strictEqual(upstreamReqDestroyed, true, 'Upstream request must be destroyed on client disconnect');
+  assert.strictEqual(upstreamResDestroyed, true, 'Upstream response must be destroyed on client disconnect');
+});
+
+test('stream handler - returns 504 on upstream stream timeout and getTelegramFile timeout', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+
+  t.after(() => {
+    clearTelegramFileCache();
+    globalThis.fetch = originalFetch;
+    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+  });
+
+  // 1. getFile AbortSignal timeout -> 504
+  globalThis.fetch = async () => {
+    const err = new Error('The operation was aborted due to timeout');
+    err.name = 'TimeoutError';
+    throw err;
+  };
+  await assert.rejects(
+    async () => getTelegramFile('fake-token', 'timeout_file_123', { timeoutMs: 10 }),
+    (err) => {
+      assert.strictEqual(err.statusCode, 504);
+      assert.match(err.message, /timed out/i);
+      return true;
+    }
+  );
+
+  // 2. Upstream CDN stream timeout -> 504
+  process.env.TELEGRAM_BOT_TOKEN = 'stream_timeout_token';
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      result: {
+        file_id: 'stream_timeout_123',
+        file_path: 'music/stalled.mp3'
+      }
+    })
+  });
+
+  let destroyedOnTimeout = false;
+  const stalledHttpsRequest = (_url, _options, _cb) => {
+    const req = new PassThrough();
+    req.setTimeout = (ms) => {
+      setTimeout(() => req.emit('timeout'), ms);
+    };
+    req.destroy = () => { destroyedOnTimeout = true; };
+    req.end = () => {};
+    return req;
+  };
+
+  const res = createMockStreamRes();
+  await handler(
+    { method: 'GET', query: { file_id: 'stream_timeout_123' }, headers: {} },
+    res,
+    { httpsRequest: stalledHttpsRequest, timeoutMs: 15 }
+  );
+
+  assert.strictEqual(destroyedOnTimeout, true);
+  assert.strictEqual(res.statusCode, 504);
+  assert.match(res.body.error, /timed out/i);
 });

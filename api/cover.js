@@ -1,6 +1,12 @@
 import https from 'node:https';
 import { requireEnv, validateFileId } from './_lib/utils.js';
-import { telegramRequest, getCachedTelegramFile, streamTelegramWithRetry } from './_lib/telegram.js';
+import {
+  telegramRequest,
+  getCachedTelegramFile,
+  streamTelegramWithRetry,
+  telegramHttpsAgent,
+  DEFAULT_UPSTREAM_TIMEOUT_MS
+} from './_lib/telegram.js';
 
 function inferCoverContentType(filePath = '') {
   const lowerPath = String(filePath).toLowerCase();
@@ -46,6 +52,8 @@ export default async function handler(req, res, deps = {}) {
     validateFileId(fileId);
 
     const httpsRequest = deps.httpsRequest || https.request;
+    const agent = deps.agent !== undefined ? deps.agent : telegramHttpsAgent;
+    const timeoutMs = Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0 ? deps.timeoutMs : DEFAULT_UPSTREAM_TIMEOUT_MS;
     const fetcher = () => getTelegramFileMeta(token, fileId);
     const { file, fromCache } = await getCachedTelegramFile(token, fileId, fetcher);
 
@@ -64,7 +72,10 @@ export default async function handler(req, res, deps = {}) {
       initialFile: file,
       fromCache,
       fetcher,
+      req,
       httpsRequest,
+      agent,
+      timeoutMs,
       buildHeaders: buildCoverHeaders
     }, res);
   } catch (error) {
