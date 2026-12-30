@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds, syncNextIndex, warmTrack, maybePreloadNextTrack, clearTrackPreload, setPreloadAudioForTest, resetPreloadForTest, setAudioCacheForTest } from '../js/app.js';
+import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds, syncNextIndex, warmTrack, maybePreloadNextTrack, clearTrackPreload, setPreloadAudioForTest, resetPreloadForTest, setAudioCacheForTest, updateProgress, setBufferingState, handleAudioError, resetPlaybackControlForTest } from '../js/app.js';
 import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime, normalizePlayerMode } from '../js/device-3d.js';
 import { HealersConsole } from '../js/healers-console.js';
 
@@ -4969,4 +4969,299 @@ test('startSong uses cached Blob URLs synchronously, aborts background caching o
   assert.strictEqual(mockAudio.src, '/api/stream?file_id=f_net');
   assert.strictEqual(activeUrl, null);
   assert.strictEqual(events[0], 'abort_bg');
+});
+
+test('Strategy 5: updateProgress throttles redundant DOM/ARIA writes and prefers CSS --progress variable', (t) => {
+  const prevAudio = elements.audio;
+  const prevProgressBar = elements.progressBar;
+  const prevCurrentTime = elements.currentTime;
+  const prevTotalTime = elements.totalTime;
+
+  let setPropCalls = [];
+  let bgWrites = 0;
+  let ariaWrites = 0;
+  let progressEvents = 0;
+
+  const unsub = subscribePlayerState((_snap, reason) => {
+    if (reason === 'progress') progressEvents++;
+  });
+
+  t.after(() => {
+    unsub();
+    resetPlaybackControlForTest();
+    elements.audio = prevAudio;
+    elements.progressBar = prevProgressBar;
+    elements.currentTime = prevCurrentTime;
+    elements.totalTime = prevTotalTime;
+    state.songs = [];
+    state.currentIndex = -1;
+    state.isSeeking = false;
+  });
+
+  resetPlaybackControlForTest();
+  state.isSeeking = false;
+  state.songs = [{ file_id: 'f_prog', file_unique_id: 'u_prog', title: 'Prog', duration: 200 }];
+  state.currentIndex = 0;
+
+  elements.audio = { currentTime: 10.0, duration: 200 };
+  elements.currentTime = { textContent: '' };
+  elements.totalTime = { textContent: '' };
+  elements.progressBar = {
+    min: '0',
+    max: '100',
+    value: '0',
+    style: {
+      setProperty(k, v) { setPropCalls.push([k, v]); },
+      set background(_v) { bgWrites++; }
+    },
+    setAttribute(k) {
+      if (k === 'aria-valuetext') ariaWrites++;
+    }
+  };
+
+  // First render writes both --progress and whole-second aria/time text
+  updateProgress({ force: true });
+  assert.strictEqual(setPropCalls.length, 1);
+  assert.strictEqual(setPropCalls[0][0], '--progress');
+  assert.strictEqual(setPropCalls[0][1], '5.00%');
+  assert.strictEqual(bgWrites, 0, 'Must use --progress instead of inline linear-gradient background when setProperty exists');
+  assert.strictEqual(ariaWrites, 1);
+  assert.strictEqual(progressEvents, 1);
+
+  // Tiny sub-threshold tick (0.02% delta, same whole second) is completely skipped
+  elements.audio.currentTime = 10.04;
+  updateProgress();
+  assert.strictEqual(setPropCalls.length, 1);
+  assert.strictEqual(ariaWrites, 1);
+  assert.strictEqual(progressEvents, 1);
+
+  // Larger sub-second tick (0.25% delta, still second 10) updates --progress but skips aria/time text
+  elements.audio.currentTime = 10.5;
+  updateProgress();
+  assert.strictEqual(setPropCalls.length, 2);
+  assert.strictEqual(setPropCalls[1][1], '5.25%');
+  assert.strictEqual(ariaWrites, 1, 'aria-valuetext must only update when whole second changes');
+  assert.strictEqual(progressEvents, 2);
+
+  // Crossing to second 11 updates both --progress and aria/time text
+  elements.audio.currentTime = 11.1;
+  updateProgress();
+  assert.strictEqual(setPropCalls.length, 3);
+  assert.strictEqual(ariaWrites, 2);
+  assert.strictEqual(elements.currentTime.textContent, '0:11');
+});
+
+test('Strategy 5: buffering state toggles ARIA/class and handleAudioError performs single bounded retry + blob fallback', async (t) => {
+  const prevAudio = elements.audio;
+  const prevPlayButton = elements.playButton;
+  const prevToast = elements.toastContainer;
+  const prevNowTitle = elements.nowTitle;
+  const prevNowArtist = elements.nowArtist;
+  const prevTotalTime = elements.totalTime;
+  const prevCurrentTime = elements.currentTime;
+  const prevAlbumArt = elements.albumArtPlaceholder;
+
+  const deletedSongs = [];
+  const playAttrs = new Map();
+  const playClasses = new Set();
+  const mockCache = {
+    isPersistentSupported: () => true,
+    getMemoryPlaybackUrl: () => null,
+    resolvePlaybackUrl: async () => ({ url: 'blob:corrupt/u_retry', source: 'cache' }),
+    promotePersistentToMemory: async () => null,
+    cacheSong: async () => false,
+    abortBackgroundCaching: () => {},
+    syncPinnedSongs: async () => ({ cached: 0, total: 0 }),
+    deleteCachedSong: (song) => { deletedSongs.push(song.file_unique_id); },
+    setActivePlaybackUrl: () => {}
+  };
+
+  t.after(() => {
+    setAudioCacheForTest(null);
+    resetPlaybackControlForTest();
+    elements.audio = prevAudio;
+    elements.playButton = prevPlayButton;
+    elements.toastContainer = prevToast;
+    elements.nowTitle = prevNowTitle;
+    elements.nowArtist = prevNowArtist;
+    elements.totalTime = prevTotalTime;
+    elements.currentTime = prevCurrentTime;
+    elements.albumArtPlaceholder = prevAlbumArt;
+    state.songs = [];
+    state.currentIndex = -1;
+    state.isBuffering = false;
+  });
+
+  setAudioCacheForTest(mockCache);
+  resetPlaybackControlForTest();
+
+  const mockAudio = {
+    src: '',
+    paused: false,
+    ended: false,
+    currentTime: 0,
+    duration: 180,
+    getAttribute(k) { return k === 'src' ? this.src || null : null; },
+    async play() { this.paused = false; }
+  };
+  elements.audio = mockAudio;
+  elements.playButton = {
+    setAttribute(k, v) { playAttrs.set(k, String(v)); },
+    classList: {
+      toggle(cls, flag) { if (flag) playClasses.add(cls); else playClasses.delete(cls); }
+    }
+  };
+  elements.toastContainer = { innerHTML: '', appendChild() {} };
+  elements.nowTitle = { textContent: '' };
+  elements.nowArtist = { textContent: '' };
+  elements.totalTime = { textContent: '' };
+  elements.currentTime = { textContent: '' };
+  elements.albumArtPlaceholder = { innerHTML: '', style: {}, classList: { add: () => {}, remove: () => {} } };
+
+  state.songs = [{ file_id: 'f_retry', file_unique_id: 'u_retry', title: 'Retry Song', performer: 'A', duration: 180 }];
+  state.currentIndex = 0;
+
+  // 1. setBufferingState updates snapshot, aria-busy, and .is-buffering class
+  setBufferingState(true);
+  assert.strictEqual(getPlayerSnapshot().isBuffering, true);
+  assert.strictEqual(playAttrs.get('aria-busy'), 'true');
+  assert.strictEqual(playClasses.has('is-buffering'), true);
+
+  setBufferingState(false);
+  assert.strictEqual(getPlayerSnapshot().isBuffering, false);
+  assert.strictEqual(playAttrs.get('aria-busy'), 'false');
+  assert.strictEqual(playClasses.has('is-buffering'), false);
+
+  // 2. Failing cached blob URL deletes cache entry and retries immediately via /api/stream
+  await playerActions.startSong(0);
+  assert.strictEqual(mockAudio.src, 'blob:corrupt/u_retry');
+  assert.strictEqual(handleAudioError(), true);
+  assert.deepStrictEqual(deletedSongs, ['u_retry']);
+  assert.strictEqual(mockAudio.src, '/api/stream?file_id=f_retry');
+
+  // 3. Second error on same track exhausts retry budget (MAX_STREAM_RETRIES = 1) and stops retrying
+  assert.strictEqual(handleAudioError(), false);
+  assert.strictEqual(getPlayerSnapshot().isBuffering, false);
+});
+
+test('Strategy 5: device-media.js deduplicates cover Image fetches across repeated metadata triggers', () => {
+  const code = fs.readFileSync('js/device-media.js', 'utf8');
+  const originalWindow = globalThis.window;
+  const originalDocument = globalThis.document;
+  const originalNavigator = globalThis.navigator;
+  const originalImage = globalThis.Image;
+  const originalMediaMetadata = globalThis.MediaMetadata;
+  const originalMutationObserver = globalThis.MutationObserver;
+
+  const createdImages = [];
+  const audioListeners = {};
+  const emitAudio = (ev) => {
+    for (const fn of audioListeners[ev] || []) fn();
+  };
+  let latestMeta = null;
+
+  try {
+    const mockCoverImg = {
+      src: '/api/cover?file_id=cov_dup_1',
+      getAttribute(k) { return k === 'src' ? this.src : null; }
+    };
+    const mockTitle = { textContent: 'Track One' };
+    const mockArtist = { textContent: 'Artist One' };
+    const mockAudio = {
+      src: '/api/stream?file_id=f1',
+      paused: false,
+      duration: 180,
+      currentTime: 0,
+      addEventListener(ev, fn) {
+        if (!audioListeners[ev]) audioListeners[ev] = [];
+        audioListeners[ev].push(fn);
+      }
+    };
+
+    class MockImage {
+      constructor() {
+        this.naturalWidth = 500;
+        this.naturalHeight = 500;
+        this.onload = null;
+        this.onerror = null;
+        this._src = '';
+        createdImages.push(this);
+      }
+      set src(v) { this._src = v; }
+      get src() { return this._src; }
+    }
+
+    function MockMediaMetadata(init) {
+      Object.assign(this, init);
+    }
+
+    const navMock = {
+      mediaSession: {
+        set metadata(v) { latestMeta = v; },
+        get metadata() { return latestMeta; },
+        setActionHandler() {},
+        setPositionState() {}
+      }
+    };
+
+    globalThis.Image = MockImage;
+    globalThis.MediaMetadata = MockMediaMetadata;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: navMock });
+    globalThis.window = {
+      location: { href: 'https://healers.example/' },
+      MediaMetadata: MockMediaMetadata
+    };
+    globalThis.document = {
+      readyState: 'complete',
+      getElementById(id) {
+        if (id === 'audio-player') return mockAudio;
+        if (id === 'now-title') return mockTitle;
+        if (id === 'now-artist') return mockArtist;
+        if (id === 'album-art-placeholder') return { querySelector: (sel) => (sel === 'img' ? mockCoverImg : null) };
+        return null;
+      },
+      createElement() {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            fillRect() {},
+            createRadialGradient: () => ({ addColorStop() {} }),
+            fillText() {}
+          }),
+          toDataURL: () => 'data:image/png;base64,abc'
+        };
+      },
+      addEventListener() {}
+    };
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+    new Function(code)();
+    assert.strictEqual(createdImages.length, 1, 'Initial metadata update loads cover once');
+
+    // Repeated loadedmetadata and play events while cover is in-flight must NOT spawn duplicate Image requests
+    emitAudio('loadedmetadata');
+    emitAudio('play');
+    assert.strictEqual(createdImages.length, 1, 'In-flight cover load must be deduplicated');
+
+    // Complete first image load -> metadata upgrades to real cover
+    createdImages[0].onload();
+    assert.strictEqual(latestMeta.artwork[0].src, 'https://healers.example/api/cover?file_id=cov_dup_1');
+
+    // New track reusing same loaded cover URL updates metadata immediately with zero extra Image fetch
+    mockTitle.textContent = 'Track Two';
+    emitAudio('play');
+    assert.strictEqual(createdImages.length, 1, 'Already-loaded cover URL must not re-fetch');
+    assert.strictEqual(latestMeta.title, 'Track Two');
+    assert.strictEqual(latestMeta.artwork[0].src, 'https://healers.example/api/cover?file_id=cov_dup_1');
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.document = originalDocument;
+    if (originalNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: originalNavigator });
+    }
+    globalThis.Image = originalImage;
+    globalThis.MediaMetadata = originalMediaMetadata;
+    globalThis.MutationObserver = originalMutationObserver;
+  }
 });
