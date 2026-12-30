@@ -191,7 +191,7 @@ test('handler - refresh parameter works without authorization header and respect
     assert.strictEqual(Array.isArray(res.body), true);
   }
 
-  // 3. Normal GET /api/songs -> does not include throttled field
+  // 3. Normal GET /api/songs -> does not include throttled field and exposes stable file_unique_id
   {
     telegramCalled = false;
     const req = { method: 'GET', query: {}, headers: {} };
@@ -203,5 +203,6 @@ test('handler - refresh parameter works without authorization header and respect
     assert.strictEqual(telegramCalled, false);
     assert.strictEqual(res.body.throttled, undefined);
     assert.strictEqual(Array.isArray(res.body), true);
+    assert.strictEqual(res.body[0].file_unique_id, 's1');
   }
 });

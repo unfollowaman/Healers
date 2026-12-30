@@ -1,4 +1,16 @@
 import MurexSearch from './search.js';
+import { createAudioCache } from './audio-cache.js';
+
+let audioCache = createAudioCache();
+let playbackRequestToken = 0;
+
+export function setAudioCacheForTest(customCache) {
+    audioCache = customCache || createAudioCache();
+}
+
+export function getAudioCacheForTest() {
+    return audioCache;
+}
 
 // Bolt Optimization: Reusable Intl.Collator instance avoids reinstantiating
 // Intl.Collator objects on every sort comparison (~50x speedup in sort operations).
@@ -1326,6 +1338,26 @@ function loadPlaylists() {
         state.playlists = [defaultPl1, defaultPl2];
         savePlaylists();
     }
+    syncOfflinePlaylists({ download: false });
+}
+
+function getAllOfflineSongs() {
+    const seen = new Set();
+    const list = [];
+    for (const pl of state.playlists || []) {
+        if (!pl?.isOffline || !Array.isArray(pl.songs)) continue;
+        for (const song of pl.songs) {
+            const key = song?.file_unique_id || song?.file_id;
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            list.push(song);
+        }
+    }
+    return list;
+}
+
+function syncOfflinePlaylists({ download = false } = {}) {
+    return audioCache.syncPinnedSongs(getAllOfflineSongs(), { download }).catch(() => ({ cached: 0, total: 0 }));
 }
 
 function savePlaylists() {
@@ -1776,8 +1808,12 @@ function deleteActivePlaylist() {
     if (!pl) return;
 
     if (confirm(`Are you sure you want to delete "${pl.title}"?`)) {
+        const wasOffline = Boolean(pl.isOffline);
         state.playlists = state.playlists.filter((p) => p.id !== pl.id);
         savePlaylists();
+        if (wasOffline) {
+            syncOfflinePlaylists({ download: false });
+        }
         showToast(`Deleted playlist "${pl.title}"`);
         showPlaylistsHubView();
     }
@@ -1819,6 +1855,9 @@ function addSongToPlaylist(playlist, song) {
         playlist.updatedAt = Date.now();
         savePlaylists();
         renderPlaylistDetail();
+        if (playlist.isOffline) {
+            audioCache.cacheSong(song, { pinned: true, force: true, promoteToMemory: false }).catch(() => {});
+        }
     }
 }
 
@@ -1829,6 +1868,9 @@ function removeSongFromPlaylist(playlist, index) {
     playlist.updatedAt = Date.now();
     savePlaylists();
     renderPlaylistDetail();
+    if (playlist.isOffline) {
+        syncOfflinePlaylists({ download: false });
+    }
     showToast(`Removed "${removedTrack?.title || 'Track'}"`);
 }
 
@@ -2510,6 +2552,9 @@ export function syncNextIndex({ forceRecompute = false } = {}) {
 
 export function warmTrack(song, level = 'metadata') {
     if (!song?.file_id || isSaveDataEnabled()) return false;
+    if (audioCache.getMemoryPlaybackUrl(song)) {
+        return false;
+    }
     if (preloadedFileId === song.file_id && (preloadedLevel === 'auto' || preloadedLevel === level)) {
         return false;
     }
@@ -2549,10 +2594,23 @@ export function maybePreloadNextTrack() {
         return false;
     }
 
+    if (currentSong && isBufferedEnough) {
+        audioCache.cacheSong(currentSong, { promoteToMemory: true }).catch(() => {});
+    }
+
     const nextIdx = syncNextIndex();
     const nextSong = nextIdx >= 0 ? state.songs[nextIdx] : null;
     if (!nextSong || (currentSong && nextSong.file_id === currentSong.file_id)) {
         return false;
+    }
+
+    if (audioCache.getMemoryPlaybackUrl(nextSong)) {
+        return false;
+    }
+
+    if (audioCache.isPersistentSupported()) {
+        audioCache.cacheSong(nextSong, { promoteToMemory: true }).catch(() => {});
+        return true;
     }
 
     return warmTrack(nextSong, 'auto');
@@ -2564,6 +2622,7 @@ async function startSong(index) {
     const song = getCurrentSong();
     if (!song) return;
 
+    const reqToken = ++playbackRequestToken;
     hasActiveCanPlayThrough = false;
     if (preloadedFileId && preloadedFileId !== song.file_id) {
         clearTrackPreload();
@@ -2573,7 +2632,27 @@ async function startSong(index) {
     syncNextIndex({ forceRecompute: true });
 
     updateNowPlaying(song);
-    const streamUrl = getStreamUrl(song.file_id);
+
+    let streamUrl = audioCache.getMemoryPlaybackUrl(song);
+    let playbackSource = streamUrl ? 'memory' : 'network';
+
+    if (!streamUrl) {
+        if (audioCache.isPersistentSupported()) {
+            const resolved = await audioCache.resolvePlaybackUrl(song);
+            if (reqToken !== playbackRequestToken) return;
+            streamUrl = resolved.url || getStreamUrl(song.file_id);
+            playbackSource = resolved.source;
+        } else {
+            streamUrl = getStreamUrl(song.file_id);
+        }
+    }
+
+    if (playbackSource === 'network') {
+        audioCache.abortBackgroundCaching();
+    }
+
+    audioCache.setActivePlaybackUrl(playbackSource === 'network' ? null : streamUrl);
+
     const currentSrc = typeof elements.audio?.getAttribute === 'function'
         ? elements.audio.getAttribute('src')
         : elements.audio?.src;
@@ -2586,8 +2665,10 @@ async function startSong(index) {
 
     try {
         await elements.audio.play();
+        if (reqToken !== playbackRequestToken) return;
         logPlayEvent(song);
     } catch (error) {
+        if (reqToken !== playbackRequestToken) return;
         console.warn('Autoplay prevented or playback interrupted:', error);
     }
     updatePlayButton();
@@ -2745,7 +2826,15 @@ export async function loadSongs() {
             state.currentIndex = 0;
             syncNextIndex({ forceRecompute: true });
             updateNowPlaying(getCurrentSong());
-            warmTrack(state.songs[0], 'metadata');
+            if (audioCache.isPersistentSupported()) {
+                audioCache.promotePersistentToMemory(state.songs[0]).then((cachedUrl) => {
+                    if (!cachedUrl) {
+                        warmTrack(state.songs[0], 'metadata');
+                    }
+                }).catch(() => {});
+            } else {
+                warmTrack(state.songs[0], 'metadata');
+            }
         } else {
             state.currentIndex = -1;
             state.nextIndex = -1;
@@ -3853,7 +3942,19 @@ function bindEvents() {
                 elements.plOfflineBtn.setAttribute('aria-pressed', String(pl.isOffline));
             }
             if (elements.plOfflineLabel) elements.plOfflineLabel.textContent = pl.isOffline ? 'Downloaded' : 'Offline';
-            showToast(pl.isOffline ? 'Downloaded for offline listening' : 'Removed from offline storage');
+            if (pl.isOffline) {
+                showToast(`Caching "${pl.title}" for offline listening...`);
+                syncOfflinePlaylists({ download: true }).then((summary) => {
+                    if (summary.total > 0) {
+                        showToast(`Cached ${summary.cached}/${summary.total} tracks in "${pl.title}"`);
+                    } else {
+                        showToast('Downloaded for offline listening');
+                    }
+                });
+            } else {
+                syncOfflinePlaylists({ download: false });
+                showToast('Removed from offline storage');
+            }
         });
     }
 
