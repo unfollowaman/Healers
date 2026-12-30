@@ -1,6 +1,14 @@
 import https from 'node:https';
 import { requireEnv, validateFileId } from './_lib/utils.js';
-import { getCachedTelegramFile, streamTelegramWithRetry } from './_lib/telegram.js';
+import {
+  getCachedTelegramFile,
+  streamTelegramWithRetry,
+  telegramHttpsAgent,
+  DEFAULT_API_TIMEOUT_MS,
+  DEFAULT_UPSTREAM_TIMEOUT_MS,
+  createTimeoutSignal,
+  isTimeoutError
+} from './_lib/telegram.js';
 
 export { validateFileId };
 
@@ -31,15 +39,29 @@ export function inferAudioContentType(filePath = '') {
   return 'audio/mpeg';
 }
 
-export async function getTelegramFile(token, fileId) {
+export async function getTelegramFile(token, fileId, options = {}) {
   const url = new URL(`${TELEGRAM_API_BASE}${token}/getFile`);
   url.searchParams.set('file_id', fileId);
 
-  const response = await fetch(url, {
-    headers: {
-      Accept: 'application/json'
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_API_TIMEOUT_MS;
+  const signal = createTimeoutSignal(timeoutMs);
+
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        Accept: 'application/json'
+      },
+      ...(signal ? { signal } : {})
+    });
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      const timeoutError = new Error('Telegram getFile request timed out.');
+      timeoutError.statusCode = 504;
+      throw timeoutError;
     }
-  });
+    throw error;
+  }
   const body = await response.json().catch(() => null);
 
   if (!response.ok || !body?.ok) {
@@ -79,7 +101,9 @@ export default async function handler(req, res, deps = {}) {
     validateFileId(fileId);
 
     const httpsRequest = deps.httpsRequest || https.request;
-    const fetcher = () => getTelegramFile(token, fileId);
+    const agent = deps.agent !== undefined ? deps.agent : telegramHttpsAgent;
+    const timeoutMs = Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0 ? deps.timeoutMs : DEFAULT_UPSTREAM_TIMEOUT_MS;
+    const fetcher = () => getTelegramFile(token, fileId, { timeoutMs: deps.apiTimeoutMs });
     const { file, fromCache } = await getCachedTelegramFile(token, fileId, fetcher);
 
     if (req.method === 'HEAD') {
@@ -99,7 +123,10 @@ export default async function handler(req, res, deps = {}) {
       fromCache,
       fetcher,
       range: req.headers?.range,
+      req,
       httpsRequest,
+      agent,
+      timeoutMs,
       buildHeaders: buildAudioHeaders
     }, res);
   } catch (error) {
