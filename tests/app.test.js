@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
+import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds, syncNextIndex, warmTrack, maybePreloadNextTrack, clearTrackPreload, setPreloadAudioForTest, resetPreloadForTest } from '../js/app.js';
 import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime, normalizePlayerMode } from '../js/device-3d.js';
 import { HealersConsole } from '../js/healers-console.js';
 
@@ -4668,4 +4668,199 @@ test('The One (Phase 4) - real HealersTheOnePlayer host wiring, action callbacks
     globalThis.Image = originalImg;
     globalThis.localStorage = originalStorage;
   }
+});
+
+test('lookahead queueing and preloading: Up Next pointer, no redundant audio.load, saveData/repeat guards, and cancel on skip', async (t) => {
+  const prevAudio = elements.audio;
+  const prevPlayButton = elements.playButton;
+  const prevNowTitle = elements.nowTitle;
+  const prevNowArtist = elements.nowArtist;
+  const prevTotalTime = elements.totalTime;
+  const prevCurrentTime = elements.currentTime;
+  const prevAlbumArt = elements.albumArtPlaceholder;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const createMockAudio = () => {
+    const attrs = new Map();
+    return {
+      src: '',
+      preload: 'metadata',
+      muted: false,
+      paused: false,
+      ended: false,
+      currentTime: 0,
+      duration: 200,
+      readyState: 0,
+      loadCalls: 0,
+      playCalls: 0,
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'src') this.src = String(v);
+      },
+      getAttribute(k) {
+        if (k === 'src') return this.src || null;
+        return attrs.get(k) || null;
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === 'src') this.src = '';
+      },
+      load() { this.loadCalls++; },
+      async play() { this.playCalls++; this.paused = false; }
+    };
+  };
+
+  t.after(() => {
+    resetPreloadForTest();
+    elements.audio = prevAudio;
+    elements.playButton = prevPlayButton;
+    elements.nowTitle = prevNowTitle;
+    elements.nowArtist = prevNowArtist;
+    elements.totalTime = prevTotalTime;
+    elements.currentTime = prevCurrentTime;
+    elements.albumArtPlaceholder = prevAlbumArt;
+    state.isShuffle = false;
+    state.repeatMode = 'off';
+    state.nextIndex = -1;
+    state.currentIndex = -1;
+    state.songs = [];
+    recentPlayed.length = 0;
+    if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    else delete globalThis.navigator;
+  });
+
+  const activeAudio = createMockAudio();
+  const standbyAudio = createMockAudio();
+  setPreloadAudioForTest(standbyAudio);
+
+  elements.audio = activeAudio;
+  elements.playButton = { setAttribute: () => {} };
+  elements.nowTitle = { textContent: '' };
+  elements.nowArtist = { textContent: '' };
+  elements.totalTime = { textContent: '' };
+  elements.currentTime = { textContent: '' };
+  elements.albumArtPlaceholder = { innerHTML: '', style: {}, classList: { add: () => {}, remove: () => {} } };
+
+  state.songs = [
+    { file_id: 'track_0_id', file_unique_id: 'u0', title: 'Track 0', performer: 'Artist 0', duration: 200 },
+    { file_id: 'track_1_id', file_unique_id: 'u1', title: 'Track 1', performer: 'Artist 1', duration: 200 },
+    { file_id: 'track_2_id', file_unique_id: 'u2', title: 'Track 2', performer: 'Artist 2', duration: 200 }
+  ];
+  state.isShuffle = false;
+  state.repeatMode = 'off';
+  recentPlayed.length = 0;
+
+  // 1. startSong sets src without calling redundant audio.load() and computes sequential nextIndex
+  await playerActions.startSong(0);
+  assert.strictEqual(activeAudio.src, '/api/stream?file_id=track_0_id');
+  assert.strictEqual(activeAudio.loadCalls, 0);
+  assert.strictEqual(activeAudio.playCalls, 1);
+  assert.strictEqual(state.nextIndex, 1);
+
+  // Re-starting the same track skips reassigning src or load(), only resets currentTime = 0
+  activeAudio.currentTime = 45;
+  await playerActions.startSong(0);
+  assert.strictEqual(activeAudio.currentTime, 0);
+  assert.strictEqual(activeAudio.loadCalls, 0);
+  assert.strictEqual(activeAudio.playCalls, 2);
+
+  // 2. Does not preload early when unbuffered; preloads nextIndex once buffered (readyState >= 4) or near end
+  activeAudio.readyState = 1;
+  activeAudio.currentTime = 15;
+  assert.strictEqual(maybePreloadNextTrack(), false);
+  assert.strictEqual(standbyAudio.src, '');
+
+  activeAudio.currentTime = 180; // 20s remaining (<= 25s)
+  assert.strictEqual(maybePreloadNextTrack(), true);
+  assert.strictEqual(standbyAudio.preload, 'auto');
+  assert.strictEqual(standbyAudio.muted, true);
+  assert.strictEqual(standbyAudio.src, '/api/stream?file_id=track_1_id');
+
+  // 3. Skipping to a different track (index 2, not preloaded) cancels standby preload
+  await playerActions.startSong(2);
+  assert.strictEqual(standbyAudio.src, '');
+  assert.strictEqual(standbyAudio.loadCalls, 1);
+  assert.strictEqual(state.nextIndex, 0); // wrapped around
+
+  // 4. Shuffle mode pre-picks nextIndex and playNext plays that exact pre-selected track
+  state.isShuffle = true;
+  const pickedNext = syncNextIndex({ forceRecompute: true });
+  assert.ok(pickedNext === 0 || pickedNext === 1, `Expected shuffle nextIndex 0 or 1, got ${pickedNext}`);
+  playerActions.playNext();
+  await Promise.resolve();
+  assert.strictEqual(state.currentIndex, pickedNext);
+
+  // 5. Repeat-one and saveData prevent lookahead preloading
+  state.repeatMode = 'one';
+  activeAudio.readyState = 4;
+  assert.strictEqual(maybePreloadNextTrack(), false);
+
+  state.repeatMode = 'off';
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { connection: { saveData: true } }
+  });
+  assert.strictEqual(warmTrack(state.songs[0], 'metadata'), false);
+  assert.strictEqual(maybePreloadNextTrack(), false);
+});
+
+test('loadSongs warms initial track metadata when audio and document are available without altering fetch', async (t) => {
+  const prevFetch = globalThis.fetch;
+  const prevDoc = globalThis.document;
+  const prevAudio = elements.audio;
+  const prevNowTitle = elements.nowTitle;
+  const prevNowArtist = elements.nowArtist;
+  const prevCurrentTime = elements.currentTime;
+  const prevTotalTime = elements.totalTime;
+  const prevAlbumArt = elements.albumArtPlaceholder;
+
+  const createdAudio = {
+    src: '',
+    preload: '',
+    muted: false,
+    getAttribute(k) { return k === 'src' ? this.src : null; },
+    removeAttribute(k) { if (k === 'src') this.src = ''; },
+    load() {}
+  };
+
+  t.after(() => {
+    resetPreloadForTest();
+    globalThis.fetch = prevFetch;
+    globalThis.document = prevDoc;
+    elements.audio = prevAudio;
+    elements.nowTitle = prevNowTitle;
+    elements.nowArtist = prevNowArtist;
+    elements.currentTime = prevCurrentTime;
+    elements.totalTime = prevTotalTime;
+    elements.albumArtPlaceholder = prevAlbumArt;
+  });
+
+  elements.audio = { src: '' };
+  elements.nowTitle = { textContent: '' };
+  elements.nowArtist = { textContent: '' };
+  elements.currentTime = { textContent: '' };
+  elements.totalTime = { textContent: '' };
+  elements.albumArtPlaceholder = { innerHTML: '', style: {} };
+
+  globalThis.document = {
+    createElement: (tag) => (tag === 'audio' ? createdAudio : {})
+  };
+  globalThis.fetch = async (url) => {
+    assert.strictEqual(url, '/api/songs');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [
+        { file_id: 'older_track_1', title: 'Older', performer: 'A', duration: 120 },
+        { file_id: 'newest_track_2', title: 'Newest', performer: 'B', duration: 150 }
+      ]
+    };
+  };
+
+  await loadSongs();
+  assert.strictEqual(state.currentIndex, 0);
+  assert.strictEqual(state.nextIndex, 1);
+  assert.strictEqual(createdAudio.preload, 'metadata');
+  assert.strictEqual(createdAudio.muted, true);
+  assert.strictEqual(createdAudio.src, '/api/stream?file_id=newest_track_2');
 });
