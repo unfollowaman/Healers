@@ -21,6 +21,7 @@ export const state = {
     currentIndex: -1,
     nextIndex: -1,
     isSeeking: false,
+    isBuffering: false,
     isMoreOpen: false,
     isNavMenuOpen: false,
     activeNavOption: 'all-songs',
@@ -374,6 +375,7 @@ export function getPlayerSnapshot() {
             duration: song?.duration || duration || 0
         },
         isPlaying,
+        isBuffering: Boolean(state.isBuffering),
         isSeeking: Boolean(state.isSeeking),
         currentTime,
         duration,
@@ -412,8 +414,21 @@ function notifyStateChange(reason = 'state') {
 }
 
 function updateRangeStyle(slider) {
-    const percent = ((slider.value - slider.min) / (slider.max - slider.min)) * 100;
-    slider.style.background = `linear-gradient(to right, rgba(255, 255, 255, 0.9) ${percent}%, rgba(255, 255, 255, 0.2) ${percent}%)`;
+    if (!slider || !slider.style) return;
+    const min = Number(slider.min);
+    const max = Number(slider.max);
+    const val = Number(slider.value);
+    const span = (Number.isFinite(max) && Number.isFinite(min) && max > min) ? (max - min) : 100;
+    const base = Number.isFinite(min) ? min : 0;
+    const rawPct = Number.isFinite(val) ? ((val - base) / span) * 100 : 0;
+    const percent = Math.max(0, Math.min(100, rawPct));
+    const formatted = `${percent.toFixed(2)}%`;
+
+    if (typeof slider.style.setProperty === 'function') {
+        slider.style.setProperty('--progress', formatted);
+    } else {
+        slider.style.background = `linear-gradient(to right, rgba(255, 255, 255, 0.9) ${formatted}, rgba(255, 255, 255, 0.2) ${formatted})`;
+    }
 }
 
 function resetAlbumArtRotation() {
@@ -535,11 +550,17 @@ function cycleRepeatMode() {
 }
 
 let progressAnimationFrame = null;
+let lastProgressFrameMs = 0;
+const PROGRESS_LOOP_INTERVAL_MS = 100; // ~10 Hz keeps bar smooth without 60Hz repaint churn
 
 function startProgressLoop() {
     cancelProgressLoop();
-    function step() {
-        updateProgress();
+    lastProgressFrameMs = 0;
+    function step(timestamp) {
+        if (lastProgressFrameMs === 0 || (timestamp - lastProgressFrameMs) >= PROGRESS_LOOP_INTERVAL_MS) {
+            lastProgressFrameMs = timestamp || 0;
+            updateProgress();
+        }
         if (elements.audio && !elements.audio.paused && !elements.audio.ended) {
             progressAnimationFrame = requestAnimationFrame(step);
         } else {
@@ -554,6 +575,7 @@ function cancelProgressLoop() {
         cancelAnimationFrame(progressAnimationFrame);
         progressAnimationFrame = null;
     }
+    lastProgressFrameMs = 0;
 }
 
 function handleTrackEnded() {
@@ -588,7 +610,7 @@ function closeNavMenu() {
 }
 
 function showToast(message) {
-    if (!elements.toastContainer) return;
+    if (!elements.toastContainer || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
     elements.toastContainer.innerHTML = '';
     const toast = document.createElement('div');
     toast.className = 'toast';
@@ -2616,6 +2638,98 @@ export function maybePreloadNextTrack() {
     return warmTrack(nextSong, 'auto');
 }
 
+const MAX_STREAM_RETRIES = 1;
+const STREAM_RETRY_DELAY_MS = 400;
+let streamRetryCount = 0;
+let streamRetryTimer = null;
+let lastRenderedCurrentSec = -1;
+let lastRenderedTotalSec = -1;
+let lastRenderedPercent = -1;
+let lastRenderedSongKey = '';
+
+function clearStreamRetryTimer() {
+    if (streamRetryTimer) {
+        clearTimeout(streamRetryTimer);
+        streamRetryTimer = null;
+    }
+}
+
+export function setBufferingState(isBuffering) {
+    const next = Boolean(isBuffering);
+    if (state.isBuffering === next) return;
+    state.isBuffering = next;
+
+    if (elements.playButton) {
+        if (elements.playButton.classList && typeof elements.playButton.classList.toggle === 'function') {
+            elements.playButton.classList.toggle('is-buffering', next);
+        }
+        if (typeof elements.playButton.setAttribute === 'function') {
+            elements.playButton.setAttribute('aria-busy', String(next));
+        }
+    }
+    notifyStateChange('buffering');
+}
+
+function resetProgressRenderCache() {
+    lastRenderedCurrentSec = -1;
+    lastRenderedTotalSec = -1;
+    lastRenderedPercent = -1;
+    lastRenderedSongKey = '';
+}
+
+export function handleAudioError() {
+    const song = getCurrentSong();
+    const audio = elements.audio;
+    if (!song || !audio) {
+        setBufferingState(false);
+        return false;
+    }
+
+    const reqToken = playbackRequestToken;
+    const currentSrc = typeof audio.getAttribute === 'function' ? (audio.getAttribute('src') || audio.src) : audio.src;
+
+    if (streamRetryCount < MAX_STREAM_RETRIES) {
+        streamRetryCount++;
+        setBufferingState(true);
+        audioCache.abortBackgroundCaching();
+
+        const isBlobUrl = typeof currentSrc === 'string' && currentSrc.startsWith('blob:');
+        clearStreamRetryTimer();
+
+        if (isBlobUrl) {
+            // Cached blob failed to decode; drop it and fall back immediately to network stream
+            audioCache.deleteCachedSong?.(song);
+            audioCache.setActivePlaybackUrl?.(null);
+            const fallbackUrl = getStreamUrl(song.file_id);
+            audio.src = fallbackUrl;
+            audio.play?.()?.catch?.(() => {});
+            return true;
+        }
+
+        streamRetryTimer = setTimeout(() => {
+            streamRetryTimer = null;
+            if (reqToken !== playbackRequestToken) return;
+            const retryUrl = `${getStreamUrl(song.file_id)}&retry=${streamRetryCount}`;
+            audio.src = retryUrl;
+            audio.play?.()?.catch?.(() => {});
+        }, STREAM_RETRY_DELAY_MS);
+        return true;
+    }
+
+    clearStreamRetryTimer();
+    setBufferingState(false);
+    updatePlayButton();
+    showToast('Unable to play track. Please try again.');
+    return false;
+}
+
+export function resetPlaybackControlForTest() {
+    clearStreamRetryTimer();
+    streamRetryCount = 0;
+    state.isBuffering = false;
+    resetProgressRenderCache();
+}
+
 async function startSong(index) {
     if (index < 0 || index >= state.songs.length) return;
     state.currentIndex = index;
@@ -2623,6 +2737,9 @@ async function startSong(index) {
     if (!song) return;
 
     const reqToken = ++playbackRequestToken;
+    clearStreamRetryTimer();
+    streamRetryCount = 0;
+    resetProgressRenderCache();
     hasActiveCanPlayThrough = false;
     if (preloadedFileId && preloadedFileId !== song.file_id) {
         clearTrackPreload();
@@ -2651,6 +2768,7 @@ async function startSong(index) {
         audioCache.abortBackgroundCaching();
     }
 
+    setBufferingState(playbackSource === 'network');
     audioCache.setActivePlaybackUrl(playbackSource === 'network' ? null : streamUrl);
 
     const currentSrc = typeof elements.audio?.getAttribute === 'function'
@@ -2666,9 +2784,11 @@ async function startSong(index) {
     try {
         await elements.audio.play();
         if (reqToken !== playbackRequestToken) return;
+        setBufferingState(false);
         logPlayEvent(song);
     } catch (error) {
         if (reqToken !== playbackRequestToken) return;
+        setBufferingState(false);
         console.warn('Autoplay prevented or playback interrupted:', error);
     }
     updatePlayButton();
@@ -2737,23 +2857,46 @@ function updatePlayButton() {
     notifyStateChange('playback');
 }
 
-function updateProgress() {
+export function updateProgress(options = {}) {
     if (state.isSeeking) return;
 
-    const duration = elements.audio?.duration || getCurrentSong()?.duration || 0;
+    const force = Boolean(options && options.force);
+    const currentSong = getCurrentSong();
+    const songKey = currentSong ? (currentSong.file_unique_id || currentSong.file_id || '') : '';
+    const duration = elements.audio?.duration || currentSong?.duration || 0;
     const current = elements.audio?.currentTime || 0;
-    const percent = duration ? (current / duration) * 100 : 0;
+    const percent = duration ? Math.max(0, Math.min(100, (current / duration) * 100)) : 0;
 
-    const currentFormatted = formatDuration(current);
-    const totalFormatted = formatDuration(duration);
+    const currentSec = (Number.isFinite(current) && current > 0) ? Math.floor(current) : 0;
+    const totalSec = (Number.isFinite(duration) && duration > 0) ? Math.floor(duration) : 0;
 
-    if (elements.progressBar) {
-        elements.progressBar.value = String(percent);
-        elements.progressBar.setAttribute('aria-valuetext', `${currentFormatted} of ${totalFormatted}`);
-        updateRangeStyle(elements.progressBar);
+    const songChanged = songKey !== lastRenderedSongKey;
+    const secChanged = force || songChanged || currentSec !== lastRenderedCurrentSec || totalSec !== lastRenderedTotalSec;
+    const pctChanged = force || songChanged || Math.abs(percent - lastRenderedPercent) >= 0.05;
+
+    if (!secChanged && !pctChanged) {
+        return;
     }
-    if (elements.currentTime) elements.currentTime.textContent = currentFormatted;
-    if (elements.totalTime) elements.totalTime.textContent = totalFormatted;
+
+    if (pctChanged && elements.progressBar) {
+        elements.progressBar.value = String(percent);
+        updateRangeStyle(elements.progressBar);
+        lastRenderedPercent = percent;
+    }
+
+    if (secChanged) {
+        const currentFormatted = formatDuration(current);
+        const totalFormatted = formatDuration(duration);
+        if (elements.progressBar && typeof elements.progressBar.setAttribute === 'function') {
+            elements.progressBar.setAttribute('aria-valuetext', `${currentFormatted} of ${totalFormatted}`);
+        }
+        if (elements.currentTime) elements.currentTime.textContent = currentFormatted;
+        if (elements.totalTime) elements.totalTime.textContent = totalFormatted;
+        lastRenderedCurrentSec = currentSec;
+        lastRenderedTotalSec = totalSec;
+    }
+
+    lastRenderedSongKey = songKey;
     notifyStateChange('progress');
 }
 
@@ -2763,7 +2906,7 @@ function seekToProgress() {
 
     elements.audio.currentTime = (Number(elements.progressBar.value) / 100) * duration;
     state.isSeeking = false;
-    updateProgress();
+    updateProgress({ force: true });
 }
 
 export function setSeekingPreview(isSeeking, previewSeconds = null) {
@@ -4089,22 +4232,42 @@ function bindEvents() {
         updatePlayButton();
         startProgressLoop();
     });
+    elements.audio.addEventListener('playing', () => {
+        setBufferingState(false);
+        updatePlayButton();
+    });
+    elements.audio.addEventListener('waiting', () => {
+        if (!elements.audio.paused && !elements.audio.ended) {
+            setBufferingState(true);
+        }
+    });
+    elements.audio.addEventListener('stalled', () => {
+        if (!elements.audio.paused && !elements.audio.ended) {
+            setBufferingState(true);
+        }
+    });
+    elements.audio.addEventListener('canplay', () => {
+        setBufferingState(false);
+    });
     elements.audio.addEventListener('pause', () => {
+        setBufferingState(false);
         updatePlayButton();
         cancelProgressLoop();
     });
+    elements.audio.addEventListener('error', handleAudioError);
     elements.audio.addEventListener('ended', handleTrackEnded);
     elements.audio.addEventListener('canplaythrough', () => {
         hasActiveCanPlayThrough = true;
+        setBufferingState(false);
         maybePreloadNextTrack();
     });
     elements.audio.addEventListener('timeupdate', () => {
         updateProgress();
         maybePreloadNextTrack();
     });
-    elements.audio.addEventListener('loadedmetadata', updateProgress);
-    elements.audio.addEventListener('durationchange', updateProgress);
-    elements.audio.addEventListener('seeked', updateProgress);
+    elements.audio.addEventListener('loadedmetadata', () => updateProgress({ force: true }));
+    elements.audio.addEventListener('durationchange', () => updateProgress({ force: true }));
+    elements.audio.addEventListener('seeked', () => updateProgress({ force: true }));
 
     // Global Search Event Listeners
     if (elements.searchButton) {
