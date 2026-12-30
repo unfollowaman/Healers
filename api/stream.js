@@ -1,10 +1,35 @@
 import https from 'node:https';
 import { requireEnv, validateFileId } from './_lib/utils.js';
+import { getCachedTelegramFile, streamTelegramWithRetry } from './_lib/telegram.js';
 
 export { validateFileId };
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org/bot';
-const TELEGRAM_FILE_BASE = 'https://api.telegram.org/file/bot';
+
+const AUDIO_CONTENT_TYPES = {
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.webm': 'audio/webm'
+};
+
+export function inferAudioContentType(filePath = '') {
+  const lower = String(filePath).toLowerCase();
+  const dotIdx = lower.lastIndexOf('.');
+  if (dotIdx !== -1) {
+    const ext = lower.slice(dotIdx);
+    if (AUDIO_CONTENT_TYPES[ext]) {
+      return AUDIO_CONTENT_TYPES[ext];
+    }
+  }
+  return 'audio/mpeg';
+}
 
 export async function getTelegramFile(token, fileId) {
   const url = new URL(`${TELEGRAM_API_BASE}${token}/getFile`);
@@ -32,32 +57,17 @@ export async function getTelegramFile(token, fileId) {
   return body.result;
 }
 
-function streamTelegramFile({ token, filePath, range }, res) {
-  return new Promise((resolve, reject) => {
-    const fileUrl = new URL(`${TELEGRAM_FILE_BASE}${token}/${filePath}`);
-    const request = https.request(fileUrl, {
-      method: 'GET',
-      headers: range ? { Range: range } : undefined
-    }, (telegramResponse) => {
-      const headers = { ...telegramResponse.headers };
-      headers['cache-control'] = 'private, max-age=3600';
-      headers['accept-ranges'] = headers['accept-ranges'] || 'bytes';
-      headers['content-type'] = headers['content-type'] || 'audio/mpeg';
-
-      delete headers['set-cookie'];
-      delete headers['content-security-policy'];
-
-      res.writeHead(telegramResponse.statusCode || 200, headers);
-      telegramResponse.pipe(res);
-      telegramResponse.on('end', resolve);
-    });
-
-    request.on('error', reject);
-    request.end();
-  });
+function buildAudioHeaders(upstreamHeaders, filePath) {
+  const headers = { ...upstreamHeaders };
+  headers['cache-control'] = 'private, max-age=3600';
+  headers['accept-ranges'] = headers['accept-ranges'] || 'bytes';
+  if (!headers['content-type'] || headers['content-type'] === 'application/octet-stream') {
+    headers['content-type'] = inferAudioContentType(filePath);
+  }
+  return headers;
 }
 
-export default async function handler(req, res) {
+export default async function handler(req, res, deps = {}) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('Allow', 'GET, HEAD');
     return res.status(405).json({ error: 'Method not allowed.' });
@@ -68,17 +78,29 @@ export default async function handler(req, res) {
     const fileId = req.query?.file_id;
     validateFileId(fileId);
 
-    const file = await getTelegramFile(token, fileId);
+    const httpsRequest = deps.httpsRequest || https.request;
+    const fetcher = () => getTelegramFile(token, fileId);
+    const { file, fromCache } = await getCachedTelegramFile(token, fileId, fetcher);
 
     if (req.method === 'HEAD') {
       res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', inferAudioContentType(file.file_path));
+      if (Number.isFinite(file.file_size) && file.file_size > 0) {
+        res.setHeader('Content-Length', String(file.file_size));
+      }
       return res.status(200).end();
     }
 
-    await streamTelegramFile({
+    await streamTelegramWithRetry({
       token,
-      filePath: file.file_path,
-      range: req.headers.range
+      fileId,
+      initialFile: file,
+      fromCache,
+      fetcher,
+      range: req.headers?.range,
+      httpsRequest,
+      buildHeaders: buildAudioHeaders
     }, res);
   } catch (error) {
     if (!res.headersSent) {
