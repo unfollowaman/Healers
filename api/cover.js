@@ -1,16 +1,25 @@
 import https from 'node:https';
 import { requireEnv, validateFileId } from './_lib/utils.js';
-import { telegramRequest } from './_lib/telegram.js';
+import { telegramRequest, getCachedTelegramFile, streamTelegramWithRetry } from './_lib/telegram.js';
 
-const TELEGRAM_FILE_BASE = 'https://api.telegram.org/file/bot';
+function inferCoverContentType(filePath = '') {
+  const lowerPath = String(filePath).toLowerCase();
+  if (lowerPath.endsWith('.png')) {
+    return 'image/png';
+  }
+  if (lowerPath.endsWith('.webp')) {
+    return 'image/webp';
+  }
+  return 'image/jpeg';
+}
 
-async function getTelegramFilePath(token, fileId) {
+async function getTelegramFileMeta(token, fileId) {
   try {
     const result = await telegramRequest(token, 'getFile', { file_id: fileId });
     if (!result?.file_path) {
       throw new Error('Telegram did not return a downloadable file path.');
     }
-    return result.file_path;
+    return result;
   } catch (error) {
     // Override 502/etc from telegramRequest to 404 for cover images
     error.statusCode = 404;
@@ -18,38 +27,14 @@ async function getTelegramFilePath(token, fileId) {
   }
 }
 
-function streamTelegramCover({ token, filePath }, res) {
-  return new Promise((resolve, reject) => {
-    const fileUrl = new URL(`${TELEGRAM_FILE_BASE}${token}/${filePath}`);
-    const request = https.request(fileUrl, {
-      method: 'GET'
-    }, (telegramResponse) => {
-      const headers = { ...telegramResponse.headers };
-      headers['cache-control'] = 'public, max-age=604800, immutable';
-
-      let contentType = 'image/jpeg';
-      const lowerPath = filePath.toLowerCase();
-      if (lowerPath.endsWith('.png')) {
-        contentType = 'image/png';
-      } else if (lowerPath.endsWith('.webp')) {
-        contentType = 'image/webp';
-      }
-      headers['content-type'] = contentType;
-
-      delete headers['set-cookie'];
-      delete headers['content-security-policy'];
-
-      res.writeHead(telegramResponse.statusCode || 200, headers);
-      telegramResponse.pipe(res);
-      telegramResponse.on('end', resolve);
-    });
-
-    request.on('error', reject);
-    request.end();
-  });
+function buildCoverHeaders(upstreamHeaders, filePath) {
+  const headers = { ...upstreamHeaders };
+  headers['cache-control'] = 'public, max-age=604800, immutable';
+  headers['content-type'] = inferCoverContentType(filePath);
+  return headers;
 }
 
-export default async function handler(req, res) {
+export default async function handler(req, res, deps = {}) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('Allow', 'GET, HEAD');
     return res.status(405).json({ error: 'Method not allowed.' });
@@ -60,16 +45,27 @@ export default async function handler(req, res) {
     const fileId = req.query?.file_id;
     validateFileId(fileId);
 
-    const filePath = await getTelegramFilePath(token, fileId);
+    const httpsRequest = deps.httpsRequest || https.request;
+    const fetcher = () => getTelegramFileMeta(token, fileId);
+    const { file, fromCache } = await getCachedTelegramFile(token, fileId, fetcher);
 
     if (req.method === 'HEAD') {
       res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+      res.setHeader('Content-Type', inferCoverContentType(file.file_path));
+      if (Number.isFinite(file.file_size) && file.file_size > 0) {
+        res.setHeader('Content-Length', String(file.file_size));
+      }
       return res.status(200).end();
     }
 
-    await streamTelegramCover({
+    await streamTelegramWithRetry({
       token,
-      filePath
+      fileId,
+      initialFile: file,
+      fromCache,
+      fetcher,
+      httpsRequest,
+      buildHeaders: buildCoverHeaders
     }, res);
   } catch (error) {
     if (!res.headersSent) {
