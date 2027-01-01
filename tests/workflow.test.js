@@ -6,6 +6,8 @@ import https from 'node:https';
 import { EventEmitter } from 'node:events';
 import songsHandler, { normalizeChannelId, isExpectedChannel } from '../api/songs.js';
 import streamHandler, { validateFileId, getTelegramFile } from '../api/stream.js';
+import { resetCatalogCacheForTest } from '../api/_lib/catalogStore.js';
+import { clearTelegramFileCache } from '../api/_lib/telegram.js';
 import { normalizePlayerMode } from '../js/device-3d.js';
 import {
   state as sharedState,
@@ -1103,16 +1105,19 @@ acceptanceTest('Issue #3: audio error retries transiently, skips unavailable tra
     assert.match(app.getToasts().join(' '), /Playback stopped/i);
     assert.strictEqual(els.get('play-button').getAttribute('aria-label'), 'Play');
 
-    // 3. Transient network error (code 2) retries current track once after 600ms without skipping
+    // 3. Transient network error (code 2) retries current track once after 400ms without skipping
     app.clearToasts();
     app.setPlayRejectError(null);
     const loadsBeforeRetry = app.audio._loads || 0;
     const srcBeforeRetry = app.audio.src;
     app.audio.error = { code: 2 };
     app.audio.dispatchEvent('error');
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, 500));
     assert.ok((app.audio._loads || 0) > loadsBeforeRetry, 'Network error must retry loading current track');
-    assert.strictEqual(app.audio.src, srcBeforeRetry, 'First network error must retry same track instead of skipping');
+    assert.ok(
+      app.audio.src.startsWith(`${srcBeforeRetry}&retry=`),
+      `First network error must retry same track instead of skipping (got ${app.audio.src})`
+    );
 
     // 4. AbortError stays silent and NotAllowedError prompts user without auto-skipping
     app.clearToasts();
@@ -1131,28 +1136,46 @@ acceptanceTest('Issue #3: audio error retries transiently, skips unavailable tra
   }
 });
 
-acceptanceTest('Issue #3: api/stream aborts upstream Telegram request on disconnect, returns HEAD metadata, and preserves error Content-Type', async (t) => {
+acceptanceTest('Issue #3: api/stream aborts upstream Telegram request on disconnect, returns HEAD metadata, and handles upstream errors cleanly', async (t) => {
   const origFetch = globalThis.fetch;
-  const origHttpsReq = https.request;
-  const origToken = process.env.TELEGRAM_BOT_TOKEN;
+  const origEnv = { ...process.env };
   process.env.TELEGRAM_BOT_TOKEN = 'test-bot-token';
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  resetCatalogCacheForTest();
+  clearTelegramFileCache();
 
   t.after(() => {
     globalThis.fetch = origFetch;
-    https.request = origHttpsReq;
-    if (origToken !== undefined) process.env.TELEGRAM_BOT_TOKEN = origToken;
-    else delete process.env.TELEGRAM_BOT_TOKEN;
+    process.env = origEnv;
+    resetCatalogCacheForTest();
+    clearTelegramFileCache();
   });
 
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({ ok: true, result: { file_id: 'valid_file_id_1234', file_path: 'music/sample.mp3' } })
-  });
+  globalThis.fetch = async (url, opts = {}) => {
+    const s = String(url);
+    if (s.includes('mock-upstash.io')) {
+      const [, key] = JSON.parse(opts.body || '[]');
+      if (key === 'murex:catalog') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ result: JSON.stringify([{ file_id: 'valid_file_id_1234' }]) })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: '0' }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, result: { file_id: 'valid_file_id_1234', file_path: 'music/sample.mp3', file_size: 43210 } })
+    };
+  };
 
   // 1. Client disconnect aborts upstream request
   let upstreamDestroyed = false;
-  https.request = (_url, _opts, cb) => {
+  const disconnectHttpsReq = (_url, _opts, cb) => {
     const fakeReq = new EventEmitter();
     fakeReq.setTimeout = () => fakeReq;
     fakeReq.end = () => {
@@ -1167,22 +1190,33 @@ acceptanceTest('Issue #3: api/stream aborts upstream Telegram request on disconn
   };
 
   const discRes = createMockApiRes();
-  const handlerPromise = streamHandler({ method: 'GET', query: { file_id: 'valid_file_id_1234' }, headers: {} }, discRes);
+  const handlerPromise = streamHandler(
+    { method: 'GET', query: { file_id: 'valid_file_id_1234' }, headers: {} },
+    discRes,
+    { httpsRequest: disconnectHttpsReq }
+  );
   await new Promise((r) => setTimeout(r, 15));
   discRes.emit('close');
   assert.strictEqual(upstreamDestroyed, true, 'Upstream Telegram request must be destroyed on client disconnect');
-  await handlerPromise.catch(() => {});
+  await handlerPromise;
 
-  // 2. HEAD forwards upstream Content-Length, Content-Type, Accept-Ranges
-  let headMethodUsed = null;
-  https.request = (_url, opts, cb) => {
-    headMethodUsed = opts.method;
+  // 2. HEAD returns Content-Length, Content-Type, Accept-Ranges, and nosniff from cached file metadata
+  const headRes = createMockApiRes();
+  await streamHandler({ method: 'HEAD', query: { file_id: 'valid_file_id_1234' }, headers: {} }, headRes);
+  assert.strictEqual(headRes.statusCode, 200);
+  assert.strictEqual(headRes.getHeader('content-length'), '43210');
+  assert.strictEqual(headRes.getHeader('content-type'), 'audio/mpeg');
+  assert.strictEqual(headRes.getHeader('accept-ranges'), 'bytes');
+  assert.strictEqual(headRes.getHeader('x-content-type-options'), 'nosniff');
+
+  // 3. Upstream 416 error returns 416 JSON with Cache-Control: no-store (never audio/mpeg)
+  const errHttpsReq = (_url, _opts, cb) => {
     const fakeReq = new EventEmitter();
     fakeReq.setTimeout = () => fakeReq;
     fakeReq.end = () => {
       const fakeUpstream = new EventEmitter();
-      fakeUpstream.statusCode = 200;
-      fakeUpstream.headers = { 'content-type': 'audio/mpeg', 'content-length': '43210', 'accept-ranges': 'bytes' };
+      fakeUpstream.statusCode = 416;
+      fakeUpstream.headers = { 'content-range': 'bytes */1000', 'content-type': 'text/plain' };
       fakeUpstream.resume = () => {};
       cb(fakeUpstream);
     };
@@ -1190,61 +1224,54 @@ acceptanceTest('Issue #3: api/stream aborts upstream Telegram request on disconn
     return fakeReq;
   };
 
-  const headRes = createMockApiRes();
-  await streamHandler({ method: 'HEAD', query: { file_id: 'valid_file_id_1234' }, headers: {} }, headRes);
-  assert.strictEqual(headRes.statusCode, 200);
-  assert.strictEqual(headMethodUsed, 'HEAD');
-  assert.strictEqual(headRes.getHeader('content-length'), '43210');
-  assert.strictEqual(headRes.getHeader('accept-ranges'), 'bytes');
-
-  // 3. Upstream 416 error must not set audio/mpeg or private cache-control
-  https.request = (_url, _opts, cb) => {
-    const fakeReq = new EventEmitter();
-    fakeReq.setTimeout = () => fakeReq;
-    fakeReq.end = () => {
-      const fakeUpstream = new EventEmitter();
-      fakeUpstream.statusCode = 416;
-      fakeUpstream.headers = { 'content-range': 'bytes */1000', 'content-type': 'text/plain' };
-      fakeUpstream.pipe = (dst) => { dst.writableEnded = true; fakeUpstream.emit('end'); };
-      cb(fakeUpstream);
-    };
-    fakeReq.destroy = () => {};
-    return fakeReq;
-  };
-
   const errRes = createMockApiRes();
-  await streamHandler({ method: 'GET', query: { file_id: 'valid_file_id_1234' }, headers: { range: 'bytes=5000-' } }, errRes);
+  await streamHandler(
+    { method: 'GET', query: { file_id: 'valid_file_id_1234' }, headers: { range: 'bytes=5000-' } },
+    errRes,
+    { httpsRequest: errHttpsReq }
+  );
   assert.strictEqual(errRes.statusCode, 416);
   assert.notStrictEqual(errRes.getHeader('content-type'), 'audio/mpeg');
-  assert.strictEqual(errRes.getHeader('cache-control'), undefined);
+  assert.strictEqual(errRes.getHeader('cache-control'), 'no-store');
 });
 
-acceptanceTest('Issue #4: songs.js lowers CDN cache TTL, avoids cooldown lockout on failed sync, and client honors X-Throttled header', async (t) => {
+acceptanceTest('Issue #4: songs.js lowers CDN cache TTL, releases lock on failed sync, and client honors X-Throttled header', async (t) => {
   const origFetch = globalThis.fetch;
   const origEnv = { ...process.env };
   process.env.TELEGRAM_BOT_TOKEN = 'mock-tok';
   process.env.TELEGRAM_CHANNEL_ID = 'mock-ch';
   process.env.UPSTASH_REDIS_REST_URL = 'https://mock.upstash.io';
   process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis';
+  delete process.env.REFRESH_SECRET;
 
   t.after(() => {
     globalThis.fetch = origFetch;
     process.env = origEnv;
   });
 
-  let lastRunWritten = null;
+  let lockHolder = null;
+  let lockReleased = false;
   let telegramShouldFail = true;
 
   globalThis.fetch = async (url, opts = {}) => {
     const s = String(url);
     if (s.includes('mock.upstash.io')) {
-      const [cmd, key, val] = JSON.parse(opts.body || '[]');
-      if (cmd === 'GET' && key === 'murex:refresh:lastrun') return { ok: true, json: async () => ({ result: null }) };
+      const body = JSON.parse(opts.body || '[]');
+      const [cmd, key, val] = body;
       if (cmd === 'GET' && key === 'murex:catalog') return { ok: true, json: async () => ({ result: '[]' }) };
       if (cmd === 'GET' && key === 'murex:offset') return { ok: true, json: async () => ({ result: '0' }) };
-      if (cmd === 'SET' && key === 'murex:refresh:lastrun') {
-        lastRunWritten = val;
+      if (cmd === 'SET' && key === 'murex:refresh:lastrun' && body.includes('NX')) {
+        if (lockHolder !== null) return { ok: true, json: async () => ({ result: null }) };
+        lockHolder = val;
         return { ok: true, json: async () => ({ result: 'OK' }) };
+      }
+      if (cmd === 'EVAL' && body[3] === 'murex:refresh:lastrun') {
+        if (lockHolder === body[4]) {
+          lockHolder = null;
+          lockReleased = true;
+          return { ok: true, json: async () => ({ result: 1 }) };
+        }
+        return { ok: true, json: async () => ({ result: 0 }) };
       }
       return { ok: true, json: async () => ({ result: 'OK' }) };
     }
@@ -1260,20 +1287,24 @@ acceptanceTest('Issue #4: songs.js lowers CDN cache TTL, avoids cooldown lockout
   // 1. Standard read uses shorter cache TTL
   const readRes = createMockApiRes();
   await songsHandler({ method: 'GET', query: {}, headers: {} }, readRes);
-  assert.strictEqual(readRes.getHeader('cache-control'), 's-maxage=60, stale-while-revalidate=300');
+  assert.strictEqual(readRes.getHeader('cache-control'), 'public, s-maxage=60, stale-while-revalidate=120');
 
-  // 2. Failed refresh must NOT write murex:refresh:lastrun
+  // 2. Failed refresh releases lock so retries are not locked out
   const failRes = createMockApiRes();
   await songsHandler({ method: 'GET', query: { refresh: '1' }, headers: {} }, failRes);
   assert.strictEqual(failRes.statusCode, 500);
-  assert.strictEqual(lastRunWritten, null, 'Failed sync must not poison 30s cooldown');
+  assert.strictEqual(lockReleased, true, 'Failed sync must release refresh lock');
+  assert.strictEqual(lockHolder, null, 'Lock must be free immediately after failed sync');
 
-  // 3. Successful refresh writes murex:refresh:lastrun
+  // 3. Successful refresh retains cooldown lock and returns structured payload
   telegramShouldFail = false;
   const okRes = createMockApiRes();
   await songsHandler({ method: 'GET', query: { refresh: '1' }, headers: {} }, okRes);
   assert.strictEqual(okRes.statusCode, 200);
-  assert.ok(lastRunWritten !== null, 'Successful sync must record cooldown timestamp');
+  assert.ok(lockHolder !== null, 'Successful sync must retain cooldown lock');
+  assert.strictEqual(okRes.getHeader('x-throttled'), 'false');
+  assert.strictEqual(okRes.body.throttled, false);
+  assert.ok(Array.isArray(okRes.body.songs));
 
   // 4. Client honors X-Throttled: true even on plain JSON array (without .throttled prop) and counts unique new IDs
   const app = await bootFreshApp({ songs: SAMPLE_CATALOG });
@@ -1393,12 +1424,12 @@ acceptanceTest('Issue #5: playlist reorder enabled, Queue close restores prior t
     app.mod.state.playlistSearchQuery = '';
     app.mod.renderPlaylistDetail();
 
-    // Offline button hidden & does not emit fake downloaded toast
+    // Offline button stays available (backed by real audioCache + syncOfflinePlaylists from main)
     const offlineBtn = app.els.get('pl-offline-btn');
-    assert.ok(offlineBtn.hidden || offlineBtn.classList.contains('device-hidden-legacy'), 'Offline stub button must be hidden');
+    assert.ok(!offlineBtn.hidden && !offlineBtn.classList.contains('device-hidden-legacy'), 'Real Offline caching button must remain visible');
     app.clearToasts();
     offlineBtn.click();
-    assert.doesNotMatch(app.getToasts().join(' '), /Downloaded for offline/i);
+    assert.match(app.getToasts().join(' '), /Caching "Road Trip" for offline listening/i);
 
     // Share copies plain-text tracklist (no URL, no "link copied")
     app.clearToasts();

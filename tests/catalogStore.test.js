@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { getCatalogFromStore, saveCatalogToStore, getLastRefreshTime, setLastRefreshTime } from '../api/_lib/catalogStore.js';
+import {
+  getCatalogFromStore,
+  saveCatalogToStore,
+  getLastRefreshTime,
+  setLastRefreshTime,
+  acquireRefreshLock,
+  releaseRefreshLock,
+  isFileIdInCatalog,
+  resetCatalogCacheForTest
+} from '../api/_lib/catalogStore.js';
 
 test('getCatalogFromStore - successfully reads catalog and offset in parallel', async (t) => {
   const originalFetch = globalThis.fetch;
@@ -83,28 +92,31 @@ test('getCatalogFromStore - propagates custom statusCode 503 when Upstash return
   );
 });
 
-test('saveCatalogToStore - successfully saves catalog and offset in parallel', async (t) => {
+test('saveCatalogToStore - atomically commits catalog and offset via /multi-exec', async (t) => {
   const originalFetch = globalThis.fetch;
   const originalEnv = { ...process.env };
 
-  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io/';
   process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
 
   const savedPayloads = {};
 
   globalThis.fetch = async (url, options) => {
-    const body = JSON.parse(options.body);
-    const command = body[0];
-    const key = body[1];
-    const val = body[2];
+    assert.strictEqual(url, 'https://mock-upstash.io/multi-exec');
+    assert.strictEqual(options.headers.Authorization, 'Bearer mock-token');
+    const commands = JSON.parse(options.body);
+    assert.strictEqual(Array.isArray(commands), true);
+    assert.strictEqual(commands.length, 2);
 
-    assert.strictEqual(command, 'SET');
-    savedPayloads[key] = val;
+    for (const cmd of commands) {
+      assert.strictEqual(cmd[0], 'SET');
+      savedPayloads[cmd[1]] = cmd[2];
+    }
 
     return {
       ok: true,
       status: 200,
-      json: async () => ({ result: 'OK' })
+      json: async () => [{ result: 'OK' }, { result: 'OK' }]
     };
   };
 
@@ -120,7 +132,7 @@ test('saveCatalogToStore - successfully saves catalog and offset in parallel', a
   assert.strictEqual(savedPayloads['murex:offset'], '100');
 });
 
-test('saveCatalogToStore - propagates custom statusCode 503 when Upstash returns error', async (t) => {
+test('saveCatalogToStore - propagates custom statusCode 503 when Upstash multi-exec returns error', async (t) => {
   const originalFetch = globalThis.fetch;
   const originalEnv = { ...process.env };
 
@@ -131,9 +143,10 @@ test('saveCatalogToStore - propagates custom statusCode 503 when Upstash returns
     return {
       ok: true,
       status: 200,
-      json: async () => ({
-        error: 'ERR Write rejected'
-      })
+      json: async () => [
+        { error: 'ERR Write rejected' },
+        { result: 'OK' }
+      ]
     };
   };
 
@@ -150,6 +163,87 @@ test('saveCatalogToStore - propagates custom statusCode 503 when Upstash returns
       return true;
     }
   );
+});
+
+test('acquireRefreshLock and releaseRefreshLock enforce atomic NX PX and token-checked EVAL release', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
+
+  let lockHolder = null;
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (body[0] === 'SET') {
+      assert.deepStrictEqual([body[1], body[3], body[4], body[5]], ['murex:refresh:lastrun', 'NX', 'PX', '30000']);
+      if (lockHolder) return { ok: true, status: 200, json: async () => ({ result: null }) };
+      lockHolder = body[2];
+      return { ok: true, status: 200, json: async () => ({ result: 'OK' }) };
+    }
+    if (body[0] === 'EVAL') {
+      if (body[4] === lockHolder) {
+        lockHolder = null;
+        return { ok: true, status: 200, json: async () => ({ result: 1 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: 0 }) };
+    }
+  };
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  });
+
+  assert.strictEqual(await acquireRefreshLock('tok-1', 30000), true);
+  assert.strictEqual(await acquireRefreshLock('tok-2', 30000), false);
+  assert.strictEqual(await releaseRefreshLock('tok-wrong'), false);
+  assert.strictEqual(await releaseRefreshLock('tok-1'), true);
+  assert.strictEqual(await acquireRefreshLock('tok-2', 30000), true);
+});
+
+test('isFileIdInCatalog caches entries and fails closed with 503 when credentials are missing', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+    resetCatalogCacheForTest();
+  });
+
+  resetCatalogCacheForTest();
+  delete process.env.UPSTASH_REDIS_REST_URL;
+  delete process.env.UPSTASH_REDIS_REST_TOKEN;
+  await assert.rejects(
+    async () => isFileIdInCatalog('audio_12345', 'audio'),
+    (err) => err.statusCode === 503
+  );
+
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
+  let fetches = 0;
+  globalThis.fetch = async (url, options) => {
+    fetches++;
+    const body = JSON.parse(options.body);
+    if (body[1] === 'murex:catalog') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          result: JSON.stringify([{ file_id: 'audio_12345', coverFileId: 'cover_12345' }])
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ result: '1' }) };
+  };
+
+  assert.strictEqual(await isFileIdInCatalog('audio_12345', 'audio'), true);
+  assert.strictEqual(await isFileIdInCatalog('cover_12345', 'cover'), true);
+  const fetchesAfterHits = fetches;
+  assert.strictEqual(await isFileIdInCatalog('audio_12345', 'audio'), true);
+  assert.strictEqual(fetches, fetchesAfterHits, 'Cached catalog hit must not re-query Upstash');
+  assert.strictEqual(await isFileIdInCatalog('unknown_99999', 'audio'), false);
 });
 
 test('getLastRefreshTime - returns timestamp when available', async (t) => {

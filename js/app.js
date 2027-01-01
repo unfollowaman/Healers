@@ -1,4 +1,16 @@
 import MurexSearch from './search.js';
+import { createAudioCache } from './audio-cache.js';
+
+let audioCache = createAudioCache();
+let playbackRequestToken = 0;
+
+export function setAudioCacheForTest(customCache) {
+    audioCache = customCache || createAudioCache();
+}
+
+export function getAudioCacheForTest() {
+    return audioCache;
+}
 
 // Bolt Optimization: Reusable Intl.Collator instance avoids reinstantiating
 // Intl.Collator objects on every sort comparison (~50x speedup in sort operations).
@@ -11,7 +23,9 @@ export const state = {
     queueSource: 'catalog', // 'catalog' | 'playlist' | 'artist' | 'custom'
     queueSourceId: null,
     currentIndex: -1,
+    nextIndex: -1,
     isSeeking: false,
+    isBuffering: false,
     isMoreOpen: false,
     isNavMenuOpen: false,
     activeNavOption: 'all-songs',
@@ -314,6 +328,42 @@ export function formatDuration(seconds) {
     return `${minutes}:${remainder}`;
 }
 
+export function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+const SONG_THUMB_FALLBACK_HTML = `
+            <div class="song-thumb-fallback">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M9 18V5l12-2v13"></path>
+                    <circle cx="6" cy="18" r="3"></circle>
+                    <circle cx="18" cy="16" r="3"></circle>
+                </svg>
+            </div>
+        `;
+
+const TRACK_THUMB_FALLBACK_HTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+
+function bindCoverFallback(container, fallbackHtml, fallbackText = null) {
+    if (!container || typeof container.querySelector !== 'function') return;
+    const img = container.querySelector('img[data-cover-fallback]');
+    if (!img || typeof img.addEventListener !== 'function') return;
+    img.addEventListener('error', () => {
+        const parent = img.parentElement;
+        if (!parent) return;
+        if (fallbackText !== null) {
+            parent.textContent = fallbackText;
+        } else {
+            parent.innerHTML = fallbackHtml;
+        }
+    }, { once: true });
+}
+
 export function getSongThumbHtml(song, isActive, isPlaying) {
     if (isActive && isPlaying) {
         return `
@@ -326,18 +376,10 @@ export function getSongThumbHtml(song, isActive, isPlaying) {
         `;
     } else if (song && song.coverFileId) {
         return `
-            <img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='<div class=\\'song-thumb-fallback\\'><svg width=\\'20\\' height=\\'20\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'2\\' stroke-linecap=\\'round\\' stroke-linejoin=\\'round\\'><path d=\\'M9 18V5l12-2v13\\'></path><circle cx=\\'6\\' cy=\\'18\\' r=\\'3\\'></circle><circle cx=\\'18\\' cy=\\'16\\' r=\\'3\\'></circle></svg></div>'">
+            <img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="song">
         `;
     } else {
-        return `
-            <div class="song-thumb-fallback">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M9 18V5l12-2v13"></path>
-                    <circle cx="6" cy="18" r="3"></circle>
-                    <circle cx="18" cy="16" r="3"></circle>
-                </svg>
-            </div>
-        `;
+        return SONG_THUMB_FALLBACK_HTML;
     }
 }
 
@@ -415,6 +457,7 @@ export function getPlayerSnapshot() {
             duration: song?.duration || duration || 0
         },
         isPlaying,
+        isBuffering: Boolean(state.isBuffering),
         isSeeking: Boolean(state.isSeeking),
         currentTime,
         duration,
@@ -456,8 +499,21 @@ function notifyStateChange(reason = 'state') {
 }
 
 function updateRangeStyle(slider) {
-    const percent = ((slider.value - slider.min) / (slider.max - slider.min)) * 100;
-    slider.style.background = `linear-gradient(to right, rgba(255, 255, 255, 0.9) ${percent}%, rgba(255, 255, 255, 0.2) ${percent}%)`;
+    if (!slider || !slider.style) return;
+    const min = Number(slider.min);
+    const max = Number(slider.max);
+    const val = Number(slider.value);
+    const span = (Number.isFinite(max) && Number.isFinite(min) && max > min) ? (max - min) : 100;
+    const base = Number.isFinite(min) ? min : 0;
+    const rawPct = Number.isFinite(val) ? ((val - base) / span) * 100 : 0;
+    const percent = Math.max(0, Math.min(100, rawPct));
+    const formatted = `${percent.toFixed(2)}%`;
+
+    if (typeof slider.style.setProperty === 'function') {
+        slider.style.setProperty('--progress', formatted);
+    } else {
+        slider.style.background = `linear-gradient(to right, rgba(255, 255, 255, 0.9) ${formatted}, rgba(255, 255, 255, 0.2) ${formatted})`;
+    }
 }
 
 function resetAlbumArtRotation() {
@@ -485,12 +541,20 @@ function updateNowPlaying(song) {
     if (elements.totalTime) elements.totalTime.textContent = formatDuration(song.duration);
 
     if (elements.albumArtPlaceholder) {
+        elements.albumArtPlaceholder.innerHTML = '';
         if (song.coverFileId) {
-            elements.albumArtPlaceholder.innerHTML = `
-                <img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML=''">
-            `;
-        } else {
-            elements.albumArtPlaceholder.innerHTML = '';
+            if (typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof elements.albumArtPlaceholder.appendChild === 'function') {
+                const img = document.createElement('img');
+                img.src = `/api/cover?file_id=${encodeURIComponent(song.coverFileId)}`;
+                img.alt = '';
+                img.addEventListener('error', () => {
+                    if (elements.albumArtPlaceholder) elements.albumArtPlaceholder.innerHTML = '';
+                }, { once: true });
+                elements.albumArtPlaceholder.appendChild(img);
+            } else {
+                elements.albumArtPlaceholder.innerHTML = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="album">`;
+                bindCoverFallback(elements.albumArtPlaceholder, '');
+            }
         }
     }
     notifyStateChange('track');
@@ -525,12 +589,19 @@ export function generateShuffleOrder(startIndex) {
 
 function toggleShuffle() {
     state.isShuffle = !state.isShuffle;
+    syncNextIndex({ forceRecompute: true });
     if (elements.shuffleButton) {
         elements.shuffleButton.classList.toggle('active', state.isShuffle);
         elements.shuffleButton.setAttribute('aria-pressed', String(state.isShuffle));
         elements.shuffleButton.setAttribute('aria-label', state.isShuffle ? 'Shuffle on' : 'Shuffle off');
     }
     if (state.isQueueOpen) renderQueueList();
+    if (!maybePreloadNextTrack()) {
+        const nextSong = state.nextIndex >= 0 ? state.songs[state.nextIndex] : null;
+        if (nextSong && preloadedFileId && preloadedFileId !== nextSong.file_id) {
+            clearTrackPreload();
+        }
+    }
     notifyStateChange('shuffle');
 }
 
@@ -563,15 +634,26 @@ function cycleRepeatMode() {
         elements.repeatButton.setAttribute('aria-pressed', String(isActive));
         elements.repeatButton.setAttribute('aria-label', ariaLabelText);
     }
+    if (state.repeatMode === 'one') {
+        clearTrackPreload();
+    } else {
+        maybePreloadNextTrack();
+    }
     notifyStateChange('repeat');
 }
 
 let progressAnimationFrame = null;
+let lastProgressFrameMs = 0;
+const PROGRESS_LOOP_INTERVAL_MS = 100; // ~10 Hz keeps bar smooth without 60Hz repaint churn
 
 function startProgressLoop() {
     cancelProgressLoop();
-    function step() {
-        updateProgress();
+    lastProgressFrameMs = 0;
+    function step(timestamp) {
+        if (lastProgressFrameMs === 0 || (timestamp - lastProgressFrameMs) >= PROGRESS_LOOP_INTERVAL_MS) {
+            lastProgressFrameMs = timestamp || 0;
+            updateProgress();
+        }
         if (elements.audio && !elements.audio.paused && !elements.audio.ended) {
             progressAnimationFrame = requestAnimationFrame(step);
         } else {
@@ -586,6 +668,7 @@ function cancelProgressLoop() {
         cancelAnimationFrame(progressAnimationFrame);
         progressAnimationFrame = null;
     }
+    lastProgressFrameMs = 0;
 }
 
 function handleTrackEnded() {
@@ -620,7 +703,7 @@ function closeNavMenu() {
 }
 
 function showToast(message) {
-    if (!elements.toastContainer) return;
+    if (!elements.toastContainer || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
     elements.toastContainer.innerHTML = '';
     const toast = document.createElement('div');
     toast.className = 'toast';
@@ -663,6 +746,15 @@ function renderArtistAvatar(artist, container, isLarge = false) {
     const avatarDiv = document.createElement('div');
     avatarDiv.className = `artist-avatar ${isLarge ? 'artist-avatar-large' : ''}`;
 
+    const setInitialsFallback = () => {
+        avatarDiv.style.background = getArtistGradient(artist.name);
+        avatarDiv.innerHTML = '';
+        const span = document.createElement('span');
+        span.className = 'artist-initials';
+        span.textContent = getArtistInitials(artist.name);
+        avatarDiv.appendChild(span);
+    };
+
     if (artist.covers && artist.covers.length > 0) {
         const coverId = artist.covers[0];
         const img = document.createElement('img');
@@ -671,13 +763,11 @@ function renderArtistAvatar(artist, container, isLarge = false) {
         img.onerror = function() {
             // Fallback to initial gradient if image fails to load
             this.remove();
-            avatarDiv.style.background = getArtistGradient(artist.name);
-            avatarDiv.innerHTML = `<span class="artist-initials">${getArtistInitials(artist.name)}</span>`;
+            setInitialsFallback();
         };
         avatarDiv.appendChild(img);
     } else {
-        avatarDiv.style.background = getArtistGradient(artist.name);
-        avatarDiv.innerHTML = `<span class="artist-initials">${getArtistInitials(artist.name)}</span>`;
+        setInitialsFallback();
     }
 
     container.appendChild(avatarDiv);
@@ -741,7 +831,7 @@ export function renderArtistsGrid(artists) {
         const infoDiv = document.createElement('div');
         infoDiv.className = 'artist-card-info';
         infoDiv.innerHTML = `
-            <span class="artist-card-name">${artist.name}</span>
+            <span class="artist-card-name">${escapeHtml(artist.name)}</span>
             <span class="artist-card-count">${artist.songs.length} song${artist.songs.length === 1 ? '' : 's'}</span>
         `;
 
@@ -881,29 +971,34 @@ export function renderArtistTracks(artist) {
 
         let thumbHtml = '';
         if (song.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='<svg width=\\'16\\' height=\\'16\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'2\\'><path d=\\'M9 18V5l12-2v13\\'></path></svg>'">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="track">`;
         } else {
-            thumbHtml = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = TRACK_THUMB_FALLBACK_HTML;
         }
+
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || artist.name);
+        const safeActionTitle = escapeHtml(song.title || 'Track');
 
         li.innerHTML = `
             <div class="col-num track-index">${numHtml}</div>
             <div class="col-title track-title-cell">
                 <div class="track-thumb">${thumbHtml}</div>
                 <div class="track-meta">
-                    <span class="track-name">${song.title || 'Untitled'}</span>
-                    <span class="track-artist">${song.performer || artist.name}</span>
+                    <span class="track-name">${safeTitle}</span>
+                    <span class="track-artist">${safeArtist}</span>
                 </div>
             </div>
             <div class="col-album track-album-cell">Single</div>
             <div class="col-date track-date-cell">Added recently</div>
             <div class="col-time track-time-cell">${formatDuration(song.duration)}</div>
             <div class="col-actions track-actions-cell">
-                <button class="track-action-btn add-to-queue-btn" type="button" title="Add to Queue" aria-label="Add &quot;${song.title || 'Track'}&quot; to queue">
+                <button class="track-action-btn add-to-queue-btn" type="button" title="Add to Queue" aria-label="Add &quot;${safeActionTitle}&quot; to queue">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                 </button>
             </div>
         `;
+        bindCoverFallback(li, TRACK_THUMB_FALLBACK_HTML);
 
         li.querySelector('.track-title-cell').addEventListener('click', () => {
             playSongFromArtist(artist, displayIdx);
@@ -1084,7 +1179,7 @@ function renderArtistsList(artists) {
         const infoDiv = document.createElement('div');
         infoDiv.className = 'artist-list-info';
         infoDiv.innerHTML = `
-            <span class="artist-list-name">${artist.name}</span>
+            <span class="artist-list-name">${escapeHtml(artist.name)}</span>
             <span class="artist-list-count">${artist.songs.length} song${artist.songs.length === 1 ? '' : 's'}</span>
         `;
 
@@ -1367,6 +1462,26 @@ function loadPlaylists() {
         state.playlists = [defaultPl1, defaultPl2];
         savePlaylists();
     }
+    syncOfflinePlaylists({ download: false });
+}
+
+function getAllOfflineSongs() {
+    const seen = new Set();
+    const list = [];
+    for (const pl of state.playlists || []) {
+        if (!pl?.isOffline || !Array.isArray(pl.songs)) continue;
+        for (const song of pl.songs) {
+            const key = song?.file_unique_id || song?.file_id;
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            list.push(song);
+        }
+    }
+    return list;
+}
+
+function syncOfflinePlaylists({ download = false } = {}) {
+    return audioCache.syncPinnedSongs(getAllOfflineSongs(), { download }).catch(() => ({ cached: 0, total: 0 }));
 }
 
 function savePlaylists() {
@@ -1455,7 +1570,7 @@ export function renderPlaylistsHub() {
         const infoDiv = document.createElement('div');
         infoDiv.className = 'card-info';
         infoDiv.innerHTML = `
-            <span class="card-title">${pl.title || 'Untitled Playlist'}</span>
+            <span class="card-title">${escapeHtml(pl.title || 'Untitled Playlist')}</span>
             <span class="card-count">${(pl.songs || []).length} tracks</span>
         `;
 
@@ -1526,9 +1641,15 @@ export function renderPlaylistDetail() {
     if (elements.plDeleteBtn) elements.plDeleteBtn.setAttribute('aria-label', `Delete playlist "${pl.title || 'Playlist'}"`);
 
     if (elements.plOfflineBtn) {
-        elements.plOfflineBtn.hidden = true;
-        elements.plOfflineBtn.classList?.add?.('device-hidden-legacy');
-        elements.plOfflineBtn.setAttribute?.('aria-hidden', 'true');
+        elements.plOfflineBtn.hidden = false;
+        elements.plOfflineBtn.classList?.remove?.('device-hidden-legacy');
+        elements.plOfflineBtn.removeAttribute?.('aria-hidden');
+        elements.plOfflineBtn.classList?.toggle?.('active', !!pl.isOffline);
+        elements.plOfflineBtn.setAttribute?.('aria-pressed', String(!!pl.isOffline));
+        elements.plOfflineBtn.setAttribute?.('aria-label', `${pl.isOffline ? 'Remove download' : 'Download'} playlist "${pl.title || 'Playlist'}"`);
+    }
+    if (elements.plOfflineLabel) {
+        elements.plOfflineLabel.textContent = pl.isOffline ? 'Downloaded' : 'Offline';
     }
 
     renderPlaylistTracks();
@@ -1632,41 +1753,45 @@ export function renderPlaylistTracks() {
         // Cover thumb
         let thumbHtml = '';
         if (song.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='<svg width=\\'16\\' height=\\'16\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'2\\'><path d=\\'M9 18V5l12-2v13\\'></path></svg>'">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="track">`;
         } else {
-            thumbHtml = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = TRACK_THUMB_FALLBACK_HTML;
         }
 
-    const canReorder = state.playlistSortOrder === 'custom' && !state.playlistSearchQuery.trim();
-    const moveUpDisabled = !canReorder || originalIndexInPl === 0;
-    const moveDownDisabled = !canReorder || originalIndexInPl === pl.songs.length - 1;
-    const reorderTitleUp = canReorder ? 'Move Up' : 'Switch to Custom Order to reorder';
-    const reorderTitleDown = canReorder ? 'Move Down' : 'Switch to Custom Order to reorder';
+        const canReorder = state.playlistSortOrder === 'custom' && !state.playlistSearchQuery.trim();
+        const moveUpDisabled = !canReorder || originalIndexInPl === 0;
+        const moveDownDisabled = !canReorder || originalIndexInPl === pl.songs.length - 1;
+        const reorderTitleUp = canReorder ? 'Move Up' : 'Switch to Custom Order to reorder';
+        const reorderTitleDown = canReorder ? 'Move Down' : 'Switch to Custom Order to reorder';
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || 'Unknown Artist');
+        const safeActionTitle = escapeHtml(song.title || 'Track');
 
         li.innerHTML = `
             <div class="col-num track-index">${numHtml}</div>
             <div class="col-title track-title-cell">
                 <div class="track-thumb">${thumbHtml}</div>
                 <div class="track-meta">
-                    <span class="track-name">${song.title || 'Untitled'}</span>
-                    <span class="track-artist">${song.performer || 'Unknown Artist'}</span>
+                    <span class="track-name">${safeTitle}</span>
+                    <span class="track-artist">${safeArtist}</span>
                 </div>
             </div>
             <div class="col-album track-album-cell">Single</div>
             <div class="col-date track-date-cell">Added recently</div>
             <div class="col-time track-time-cell">${formatDuration(song.duration)}</div>
             <div class="col-actions track-actions-cell">
-                <button class="track-action-btn move-up-btn" type="button" title="${reorderTitleUp}" aria-label="Move &quot;${song.title || 'Track'}&quot; up" ${moveUpDisabled ? 'disabled style="opacity:0.2;"' : ''}>
+                <button class="track-action-btn move-up-btn" type="button" title="${reorderTitleUp}" aria-label="Move &quot;${safeActionTitle}&quot; up" ${moveUpDisabled ? 'disabled style="opacity:0.2;"' : ''}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"></polyline></svg>
                 </button>
-                <button class="track-action-btn move-down-btn" type="button" title="${reorderTitleDown}" aria-label="Move &quot;${song.title || 'Track'}&quot; down" ${moveDownDisabled ? 'disabled style="opacity:0.2;"' : ''}>
+                <button class="track-action-btn move-down-btn" type="button" title="${reorderTitleDown}" aria-label="Move &quot;${safeActionTitle}&quot; down" ${moveDownDisabled ? 'disabled style="opacity:0.2;"' : ''}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
                 </button>
-                <button class="track-action-btn danger remove-track-btn" type="button" title="Remove from playlist" aria-label="Remove &quot;${song.title || 'Track'}&quot; from playlist">
+                <button class="track-action-btn danger remove-track-btn" type="button" title="Remove from playlist" aria-label="Remove &quot;${safeActionTitle}&quot; from playlist">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                 </button>
             </div>
         `;
+        bindCoverFallback(li, TRACK_THUMB_FALLBACK_HTML);
 
         // Click to play
         li.querySelector('.track-title-cell').addEventListener('click', () => {
@@ -1743,21 +1868,27 @@ function renderPlaylistRecommendations() {
         const li = document.createElement('li');
         li.className = 'rec-item';
 
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || 'Unknown Artist');
+        const safeRecActionTitle = escapeHtml(song.title || 'song');
+        const recFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+
         li.innerHTML = `
             <div class="rec-info">
                 <div class="track-thumb" style="width:36px; height:36px;">
-                    ${song.coverFileId ? `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="">` : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`}
+                    ${song.coverFileId ? `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="rec">` : recFallbackSvg}
                 </div>
                 <div class="track-meta">
-                    <span class="track-name" style="font-size:13px;">${song.title || 'Untitled'}</span>
-                    <span class="track-artist" style="font-size:11px;">${song.performer || 'Unknown Artist'}</span>
+                    <span class="track-name" style="font-size:13px;">${safeTitle}</span>
+                    <span class="track-artist" style="font-size:11px;">${safeArtist}</span>
                 </div>
             </div>
-            <button class="rec-add-btn" type="button" aria-label="Add ${song.title || 'song'} to playlist">
+            <button class="rec-add-btn" type="button" aria-label="Add ${safeRecActionTitle} to playlist">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                 <span>Add</span>
             </button>
         `;
+        bindCoverFallback(li, recFallbackSvg);
 
         li.querySelector('.rec-add-btn').addEventListener('click', () => {
             addSongToPlaylist(pl, song);
@@ -1829,8 +1960,12 @@ function deleteActivePlaylist() {
     if (!pl) return;
 
     if (confirm(`Are you sure you want to delete "${pl.title}"?`)) {
+        const wasOffline = Boolean(pl.isOffline);
         state.playlists = state.playlists.filter((p) => p.id !== pl.id);
         savePlaylists();
+        if (wasOffline) {
+            syncOfflinePlaylists({ download: false });
+        }
         showToast(`Deleted playlist "${pl.title}"`);
         showPlaylistsHubView();
     }
@@ -1872,6 +2007,9 @@ function addSongToPlaylist(playlist, song) {
         playlist.updatedAt = Date.now();
         savePlaylists();
         renderPlaylistDetail();
+        if (playlist.isOffline) {
+            audioCache.cacheSong(song, { pinned: true, force: true, promoteToMemory: false }).catch(() => {});
+        }
     }
 }
 
@@ -1882,6 +2020,9 @@ function removeSongFromPlaylist(playlist, index) {
     playlist.updatedAt = Date.now();
     savePlaylists();
     renderPlaylistDetail();
+    if (playlist.isOffline) {
+        syncOfflinePlaylists({ download: false });
+    }
     showToast(`Removed "${removedTrack?.title || 'Track'}"`);
 }
 
@@ -1957,14 +2098,16 @@ function renderAddSongsModal() {
         const li = document.createElement('li');
         li.className = 'modal-song-item';
 
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || 'Unknown');
         const ariaLabel = isAdded
-            ? `Remove &quot;${song.title || 'Untitled'}&quot; from playlist`
-            : `Add &quot;${song.title || 'Untitled'}&quot; to playlist`;
+            ? `Remove &quot;${safeTitle}&quot; from playlist`
+            : `Add &quot;${safeTitle}&quot; to playlist`;
 
         li.innerHTML = `
             <div class="track-meta">
-                <span class="track-name" style="font-size:14px; font-weight:600;">${song.title || 'Untitled'}</span>
-                <span class="track-artist" style="font-size:12px; color:var(--ink-muted);">${song.performer || 'Unknown'}</span>
+                <span class="track-name" style="font-size:14px; font-weight:600;">${safeTitle}</span>
+                <span class="track-artist" style="font-size:12px; color:var(--ink-muted);">${safeArtist}</span>
             </div>
             <button class="action-btn ${isAdded ? 'secondary-action-btn' : 'primary-action-btn'}" type="button" aria-label="${ariaLabel}" style="font-size:12px; padding:4px 12px;">
                 ${isAdded ? '✓ Added' : '+ Add'}
@@ -2027,6 +2170,7 @@ function updateSongsListPlaybackState() {
     if (!song) return;
     const isPlaying = elements.audio && !elements.audio.paused && !elements.audio.ended;
     thumbWrapper.innerHTML = getSongThumbHtml(song, true, isPlaying);
+    bindCoverFallback(thumbWrapper, SONG_THUMB_FALLBACK_HTML);
 }
 
 export function renderSongsList() {
@@ -2057,10 +2201,11 @@ export function renderSongsList() {
                 ${thumbHtml}
             </div>
             <div class="song-info">
-                <span class="song-name">${songTitle}</span>
+                <span class="song-name">${escapeHtml(songTitle)}</span>
                 <span class="song-duration">${formatDuration(song.duration)}</span>
             </div>
         `;
+        bindCoverFallback(li, SONG_THUMB_FALLBACK_HTML);
 
         const playTrack = () => {
             startSong(originalIndex);
@@ -2133,6 +2278,7 @@ export function moveQueueSong(fromIndex, toIndex, focusSelector = null) {
     if (state.queueIndex >= 0 && state.queueIndex < state.queue.length) {
         syncCatalogIndexFromSong(state.queue[state.queueIndex]);
     }
+    syncNextIndex({ forceRecompute: true });
 
     if (state.isQueueOpen) {
         renderQueueList(focusSelector ? { index: toIndex, selector: focusSelector } : null);
@@ -2484,21 +2630,302 @@ export function updateVolumeIcon() {
     }
 }
 
-let playbackAttemptToken = 0;
-let retriedCurrentAttempt = false;
-let consecutivePlaybackErrors = 0;
-let retryTimerId = null;
-let stallTimerId = null;
+let preloadAudioEl = null;
+let preloadedFileId = null;
+let preloadedLevel = null;
+let hasActiveCanPlayThrough = false;
 
-function clearPlaybackTimers() {
-    if (retryTimerId !== null) {
-        clearTimeout(retryTimerId);
-        retryTimerId = null;
+export function getStreamUrl(fileId) {
+    return `/api/stream?file_id=${encodeURIComponent(fileId)}`;
+}
+
+function isSaveDataEnabled() {
+    const conn = typeof navigator !== 'undefined'
+        ? (navigator.connection || navigator.mozConnection || navigator.webkitConnection)
+        : null;
+    return Boolean(conn && (conn.saveData || conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g'));
+}
+
+export function setPreloadAudioForTest(el) {
+    preloadAudioEl = el;
+}
+
+export function resetPreloadForTest() {
+    preloadAudioEl = null;
+    preloadedFileId = null;
+    preloadedLevel = null;
+    hasActiveCanPlayThrough = false;
+}
+
+function getPreloadAudio() {
+    if (preloadAudioEl) return preloadAudioEl;
+    if (!elements.audio || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+        return null;
     }
+    const el = document.createElement('audio');
+    el.muted = true;
+    preloadAudioEl = el;
+    return el;
+}
+
+export function clearTrackPreload() {
+    preloadedFileId = null;
+    preloadedLevel = null;
+    if (!preloadAudioEl) return;
+
+    const currentSrc = typeof preloadAudioEl.getAttribute === 'function'
+        ? preloadAudioEl.getAttribute('src')
+        : preloadAudioEl.src;
+    if (currentSrc) {
+        if (typeof preloadAudioEl.removeAttribute === 'function') {
+            preloadAudioEl.removeAttribute('src');
+        } else {
+            preloadAudioEl.src = '';
+        }
+        if (typeof preloadAudioEl.load === 'function') {
+            preloadAudioEl.load();
+        }
+    }
+}
+
+export function syncNextIndex({ forceRecompute = false } = {}) {
+    const queue = getActiveQueue();
+    const len = Array.isArray(queue) ? queue.length : 0;
+    if (!len) {
+        state.nextIndex = -1;
+        return -1;
+    }
+
+    const activeIdx = getActiveQueueIndex();
+    if (!state.isShuffle) {
+        const nextIdx = (activeIdx >= 0 && activeIdx < len)
+            ? (activeIdx + 1) % len
+            : 0;
+        state.nextIndex = nextIdx;
+        return nextIdx;
+    }
+
+    const currentIsValid = !forceRecompute &&
+        Number.isInteger(state.nextIndex) &&
+        state.nextIndex >= 0 &&
+        state.nextIndex < len &&
+        (len === 1 || state.nextIndex !== activeIdx);
+
+    if (currentIsValid) {
+        return state.nextIndex;
+    }
+
+    state.nextIndex = pickShuffleNextIndex();
+    return state.nextIndex;
+}
+
+export function warmTrack(song, level = 'metadata') {
+    if (!song?.file_id || isSaveDataEnabled()) return false;
+    if (audioCache.getMemoryPlaybackUrl(song)) {
+        return false;
+    }
+    if (preloadedFileId === song.file_id && (preloadedLevel === 'auto' || preloadedLevel === level)) {
+        return false;
+    }
+    const el = getPreloadAudio();
+    if (!el) return false;
+
+    el.muted = true;
+    el.preload = level;
+    const url = getStreamUrl(song.file_id);
+    const existingSrc = typeof el.getAttribute === 'function' ? el.getAttribute('src') : el.src;
+    if (existingSrc !== url) {
+        el.src = url;
+    }
+
+    preloadedFileId = song.file_id;
+    preloadedLevel = level;
+    return true;
+}
+
+export function maybePreloadNextTrack() {
+    if (isSaveDataEnabled() || state.repeatMode === 'one') return false;
+    const queue = getActiveQueue();
+    const len = Array.isArray(queue) ? queue.length : 0;
+    if (len <= 1) return false;
+
+    const audio = elements.audio;
+    if (!audio) return false;
+
+    const currentSong = getCurrentSong();
+    const duration = (Number.isFinite(audio.duration) && audio.duration > 0)
+        ? audio.duration
+        : (currentSong?.duration || 0);
+    const currentTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const isBufferedEnough = hasActiveCanPlayThrough || (Number.isFinite(audio.readyState) && audio.readyState >= 4);
+    const isNearEnd = duration > 0 && ((duration - currentTime) <= 25 || (currentTime / duration) >= 0.75);
+
+    if (!isBufferedEnough && !isNearEnd) {
+        return false;
+    }
+
+    if (currentSong && isBufferedEnough) {
+        audioCache.cacheSong(currentSong, { promoteToMemory: true }).catch(() => {});
+    }
+
+    const nextIdx = syncNextIndex();
+    const nextSong = nextIdx >= 0 ? queue[nextIdx] : null;
+    if (!nextSong || (currentSong && nextSong.file_id === currentSong.file_id)) {
+        return false;
+    }
+
+    if (audioCache.getMemoryPlaybackUrl(nextSong)) {
+        return false;
+    }
+
+    if (audioCache.isPersistentSupported()) {
+        audioCache.cacheSong(nextSong, { promoteToMemory: true }).catch(() => {});
+        return true;
+    }
+
+    return warmTrack(nextSong, 'auto');
+}
+
+const MAX_STREAM_RETRIES = 1;
+const STREAM_RETRY_DELAY_MS = 400;
+let streamRetryCount = 0;
+let streamRetryTimer = null;
+let consecutivePlaybackErrors = 0;
+let stallTimerId = null;
+let lastRenderedCurrentSec = -1;
+let lastRenderedTotalSec = -1;
+let lastRenderedPercent = -1;
+let lastRenderedSongKey = '';
+
+function clearStreamRetryTimer() {
+    if (streamRetryTimer) {
+        clearTimeout(streamRetryTimer);
+        streamRetryTimer = null;
+    }
+}
+
+function clearStallTimer() {
     if (stallTimerId !== null) {
         clearTimeout(stallTimerId);
         stallTimerId = null;
     }
+}
+
+export function setBufferingState(isBuffering) {
+    const next = Boolean(isBuffering);
+    if (state.isBuffering === next) return;
+    state.isBuffering = next;
+
+    if (elements.playButton) {
+        if (elements.playButton.classList && typeof elements.playButton.classList.toggle === 'function') {
+            elements.playButton.classList.toggle('is-buffering', next);
+        }
+        if (typeof elements.playButton.setAttribute === 'function') {
+            elements.playButton.setAttribute('aria-busy', String(next));
+        }
+    }
+    notifyStateChange('buffering');
+}
+
+function resetProgressRenderCache() {
+    lastRenderedCurrentSec = -1;
+    lastRenderedTotalSec = -1;
+    lastRenderedPercent = -1;
+    lastRenderedSongKey = '';
+}
+
+function handleAudioStall() {
+    if (!elements.audio || elements.audio.paused || elements.audio.ended) return;
+    setBufferingState(true);
+    if (stallTimerId !== null) return;
+    const reqToken = playbackRequestToken;
+    stallTimerId = setTimeout(() => {
+        stallTimerId = null;
+        if (reqToken !== playbackRequestToken) return;
+        if (elements.audio && !elements.audio.paused && !elements.audio.ended) {
+            showToast('Buffering slowly — check connection');
+        }
+    }, 8000);
+}
+
+export function handleAudioError() {
+    const song = getCurrentSong();
+    const audio = elements.audio;
+    if (!song || !audio) {
+        setBufferingState(false);
+        return false;
+    }
+
+    const code = audio.error?.code || 0;
+    // MEDIA_ERR_ABORTED (1) occurs naturally during track switches/cancels
+    if (code === 1) return false;
+
+    const reqToken = playbackRequestToken;
+    const currentSrc = typeof audio.getAttribute === 'function' ? (audio.getAttribute('src') || audio.src) : audio.src;
+    const isBlobUrl = typeof currentSrc === 'string' && currentSrc.startsWith('blob:');
+
+    // Retry transiently once for network/unknown errors or corrupt cached blobs
+    if (code !== 4 && streamRetryCount < MAX_STREAM_RETRIES) {
+        streamRetryCount++;
+        setBufferingState(true);
+        audioCache.abortBackgroundCaching();
+        clearStreamRetryTimer();
+        clearStallTimer();
+
+        if (isBlobUrl) {
+            // Cached blob failed to decode; drop it and fall back immediately to network stream
+            audioCache.deleteCachedSong?.(song);
+            audioCache.setActivePlaybackUrl?.(null);
+            const fallbackUrl = getStreamUrl(song.file_id);
+            audio.src = fallbackUrl;
+            audio.load?.();
+            audio.play?.()?.catch?.(() => {});
+            return true;
+        }
+
+        streamRetryTimer = setTimeout(() => {
+            streamRetryTimer = null;
+            if (reqToken !== playbackRequestToken) return;
+            const retryUrl = `${getStreamUrl(song.file_id)}&retry=${streamRetryCount}`;
+            audio.src = retryUrl;
+            audio.load?.();
+            audio.play?.()?.catch?.((err) => {
+                if (reqToken !== playbackRequestToken || err?.name === 'AbortError') return;
+                console.warn('Retry playback failed:', err);
+            });
+        }, STREAM_RETRY_DELAY_MS);
+        return true;
+    }
+
+    clearStreamRetryTimer();
+    clearStallTimer();
+    setBufferingState(false);
+
+    const queue = getActiveQueue();
+    consecutivePlaybackErrors += 1;
+    const maxSkips = Math.min(3, Math.max(1, queue.length));
+
+    if (queue.length > 1 && consecutivePlaybackErrors < maxSkips) {
+        showToast(`Skipping unavailable track: "${song.title || 'Untitled'}"`);
+        playNext({ fromErrorSkip: true });
+        return true;
+    }
+
+    consecutivePlaybackErrors = 0;
+    audio.pause?.();
+    updatePlayButton();
+    showToast(queue.length > 1 ? 'Playback stopped — audio stream unavailable' : 'Unable to play track. Please try again.');
+    notifyStateChange('error');
+    return false;
+}
+
+export function resetPlaybackControlForTest() {
+    clearStreamRetryTimer();
+    clearStallTimer();
+    streamRetryCount = 0;
+    consecutivePlaybackErrors = 0;
+    state.isBuffering = false;
+    resetProgressRenderCache();
 }
 
 async function startQueueIndex(queueIndex, options = {}) {
@@ -2506,31 +2933,69 @@ async function startQueueIndex(queueIndex, options = {}) {
     const queue = getActiveQueue();
     if (queueIndex < 0 || queueIndex >= queue.length) return;
 
-    const attemptToken = ++playbackAttemptToken;
-    clearPlaybackTimers();
-    retriedCurrentAttempt = false;
+    const reqToken = ++playbackRequestToken;
+    clearStreamRetryTimer();
+    clearStallTimer();
+    streamRetryCount = 0;
     if (!options.fromErrorSkip) {
         consecutivePlaybackErrors = 0;
     }
+    resetProgressRenderCache();
+    hasActiveCanPlayThrough = false;
 
     state.queueIndex = queueIndex;
     const song = queue[queueIndex];
     if (!song) return;
     syncCatalogIndexFromSong(song);
 
+    if (preloadedFileId && preloadedFileId !== song.file_id) {
+        clearTrackPreload();
+    }
+
     recordPlayedSong(song);
+    syncNextIndex({ forceRecompute: true });
 
     updateNowPlaying(song);
-    elements.audio.src = `/api/stream?file_id=${encodeURIComponent(song.file_id)}`;
-    elements.audio.load();
+
+    let streamUrl = audioCache.getMemoryPlaybackUrl(song);
+    let playbackSource = streamUrl ? 'memory' : 'network';
+
+    if (!streamUrl) {
+        if (audioCache.isPersistentSupported()) {
+            const resolved = await audioCache.resolvePlaybackUrl(song);
+            if (reqToken !== playbackRequestToken) return;
+            streamUrl = resolved.url || getStreamUrl(song.file_id);
+            playbackSource = resolved.source;
+        } else {
+            streamUrl = getStreamUrl(song.file_id);
+        }
+    }
+
+    if (playbackSource === 'network') {
+        audioCache.abortBackgroundCaching();
+    }
+
+    setBufferingState(playbackSource === 'network');
+    audioCache.setActivePlaybackUrl(playbackSource === 'network' ? null : streamUrl);
+
+    const currentSrc = typeof elements.audio?.getAttribute === 'function'
+        ? elements.audio.getAttribute('src')
+        : elements.audio?.src;
+
+    if (currentSrc !== streamUrl) {
+        elements.audio.src = streamUrl;
+    } else if (elements.audio) {
+        elements.audio.currentTime = 0;
+    }
 
     try {
         await elements.audio.play();
-        if (attemptToken === playbackAttemptToken) {
-            logPlayEvent(song);
-        }
+        if (reqToken !== playbackRequestToken) return;
+        setBufferingState(false);
+        logPlayEvent(song);
     } catch (error) {
-        if (attemptToken !== playbackAttemptToken) return;
+        if (reqToken !== playbackRequestToken) return;
+        setBufferingState(false);
         if (error?.name === 'AbortError') {
             return;
         }
@@ -2540,7 +3005,7 @@ async function startQueueIndex(queueIndex, options = {}) {
             console.warn('Autoplay prevented or playback interrupted:', error);
         }
     }
-    if (attemptToken === playbackAttemptToken) {
+    if (reqToken === playbackRequestToken) {
         updatePlayButton();
         if (state.isQueueOpen) {
             renderQueueList();
@@ -2554,63 +3019,6 @@ async function startSong(index) {
     state.queueSource = 'catalog';
     state.queueSourceId = null;
     await startQueueIndex(index);
-}
-
-function handleAudioError() {
-    const code = elements.audio?.error?.code || 0;
-    // MEDIA_ERR_ABORTED (1) occurs naturally during track switches/cancels
-    if (code === 1) return;
-
-    const attemptToken = playbackAttemptToken;
-    const song = getCurrentSong();
-    const queue = getActiveQueue();
-
-    clearPlaybackTimers();
-
-    // Retry once on transient network error (MEDIA_ERR_NETWORK = 2)
-    if (code === 2 && !retriedCurrentAttempt && song && elements.audio) {
-        retriedCurrentAttempt = true;
-        retryTimerId = setTimeout(() => {
-            retryTimerId = null;
-            if (attemptToken !== playbackAttemptToken) return;
-            elements.audio.src = `/api/stream?file_id=${encodeURIComponent(song.file_id)}`;
-            elements.audio.load();
-            elements.audio.play().catch((err) => {
-                if (attemptToken !== playbackAttemptToken) return;
-                if (err?.name !== 'AbortError') {
-                    console.warn('Retry playback failed:', err);
-                }
-            });
-        }, 600);
-        return;
-    }
-
-    consecutivePlaybackErrors += 1;
-    const maxSkips = Math.min(3, Math.max(1, queue.length));
-
-    if (queue.length > 1 && consecutivePlaybackErrors < maxSkips) {
-        showToast(`Skipping unavailable track: "${song?.title || 'Untitled'}"`);
-        playNext({ fromErrorSkip: true });
-    } else {
-        consecutivePlaybackErrors = 0;
-        elements.audio?.pause?.();
-        updatePlayButton();
-        showToast('Playback stopped — audio stream unavailable');
-        notifyStateChange('error');
-    }
-}
-
-function handleAudioStall() {
-    notifyStateChange('buffering');
-    if (stallTimerId !== null) return;
-    const attemptToken = playbackAttemptToken;
-    stallTimerId = setTimeout(() => {
-        stallTimerId = null;
-        if (attemptToken !== playbackAttemptToken) return;
-        if (elements.audio && !elements.audio.paused && !elements.audio.ended) {
-            showToast('Buffering slowly — check connection');
-        }
-    }, 8000);
 }
 
 function togglePlayPause() {
@@ -2644,14 +3052,14 @@ function playNext(options = {}) {
     const queue = getActiveQueue();
     if (!queue.length) return;
 
-    if (state.isShuffle && !options.fromErrorSkip) {
-        const nextIndex = pickShuffleNextIndex();
-        if (nextIndex >= 0) {
-            startQueueIndex(nextIndex, options);
-        }
-    } else {
-        const currentIdx = getActiveQueueIndex();
-        const nextIndex = (currentIdx + 1) % queue.length;
+    if (options.fromErrorSkip) {
+        const nextIndex = (getActiveQueueIndex() + 1) % queue.length;
+        startQueueIndex(nextIndex, options);
+        return;
+    }
+
+    const nextIndex = syncNextIndex();
+    if (nextIndex >= 0) {
         startQueueIndex(nextIndex, options);
     }
 }
@@ -2690,23 +3098,46 @@ function updatePlayButton() {
     notifyStateChange('playback');
 }
 
-function updateProgress() {
+export function updateProgress(options = {}) {
     if (state.isSeeking) return;
 
-    const duration = elements.audio?.duration || getCurrentSong()?.duration || 0;
+    const force = Boolean(options && options.force);
+    const currentSong = getCurrentSong();
+    const songKey = currentSong ? (currentSong.file_unique_id || currentSong.file_id || '') : '';
+    const duration = elements.audio?.duration || currentSong?.duration || 0;
     const current = elements.audio?.currentTime || 0;
-    const percent = duration ? (current / duration) * 100 : 0;
+    const percent = duration ? Math.max(0, Math.min(100, (current / duration) * 100)) : 0;
 
-    const currentFormatted = formatDuration(current);
-    const totalFormatted = formatDuration(duration);
+    const currentSec = (Number.isFinite(current) && current > 0) ? Math.floor(current) : 0;
+    const totalSec = (Number.isFinite(duration) && duration > 0) ? Math.floor(duration) : 0;
 
-    if (elements.progressBar) {
-        elements.progressBar.value = String(percent);
-        elements.progressBar.setAttribute('aria-valuetext', `${currentFormatted} of ${totalFormatted}`);
-        updateRangeStyle(elements.progressBar);
+    const songChanged = songKey !== lastRenderedSongKey;
+    const secChanged = force || songChanged || currentSec !== lastRenderedCurrentSec || totalSec !== lastRenderedTotalSec;
+    const pctChanged = force || songChanged || Math.abs(percent - lastRenderedPercent) >= 0.05;
+
+    if (!secChanged && !pctChanged) {
+        return;
     }
-    if (elements.currentTime) elements.currentTime.textContent = currentFormatted;
-    if (elements.totalTime) elements.totalTime.textContent = totalFormatted;
+
+    if (pctChanged && elements.progressBar) {
+        elements.progressBar.value = String(percent);
+        updateRangeStyle(elements.progressBar);
+        lastRenderedPercent = percent;
+    }
+
+    if (secChanged) {
+        const currentFormatted = formatDuration(current);
+        const totalFormatted = formatDuration(duration);
+        if (elements.progressBar && typeof elements.progressBar.setAttribute === 'function') {
+            elements.progressBar.setAttribute('aria-valuetext', `${currentFormatted} of ${totalFormatted}`);
+        }
+        if (elements.currentTime) elements.currentTime.textContent = currentFormatted;
+        if (elements.totalTime) elements.totalTime.textContent = totalFormatted;
+        lastRenderedCurrentSec = currentSec;
+        lastRenderedTotalSec = totalSec;
+    }
+
+    lastRenderedSongKey = songKey;
     notifyStateChange('progress');
 }
 
@@ -2716,7 +3147,7 @@ function seekToProgress() {
 
     elements.audio.currentTime = (Number(elements.progressBar.value) / 100) * duration;
     state.isSeeking = false;
-    updateProgress();
+    updateProgress({ force: true });
 }
 
 export function setSeekingPreview(isSeeking, previewSeconds = null) {
@@ -2781,10 +3212,21 @@ export async function loadSongs() {
         if (state.songs.length > 0) {
             state.currentIndex = 0;
             state.queueIndex = 0;
+            syncNextIndex({ forceRecompute: true });
             updateNowPlaying(getCurrentSong());
+            if (audioCache.isPersistentSupported()) {
+                audioCache.promotePersistentToMemory(state.songs[0]).then((cachedUrl) => {
+                    if (!cachedUrl) {
+                        warmTrack(state.songs[0], 'metadata');
+                    }
+                }).catch(() => {});
+            } else {
+                warmTrack(state.songs[0], 'metadata');
+            }
         } else {
             state.currentIndex = -1;
             state.queueIndex = -1;
+            state.nextIndex = -1;
             if (elements.nowTitle) elements.nowTitle.textContent = 'No songs found';
             if (elements.nowArtist) elements.nowArtist.textContent = 'Library empty';
             notifyStateChange('catalog');
@@ -2841,8 +3283,10 @@ async function refreshCatalog() {
             throw new Error(payload?.error || `Server error (${response.status})`);
         }
 
-        const isThrottled = response.headers?.get?.('X-Throttled') === 'true' || payload?.throttled === true;
-        const newSongs = Array.isArray(payload) ? payload.slice().reverse() : [];
+        const rawSongs = Array.isArray(payload) ? payload : (Array.isArray(payload?.songs) ? payload.songs : []);
+        const isThrottled = Boolean(payload?.throttled) || response.headers?.get?.('X-Throttled') === 'true';
+        const isTruncated = Boolean(payload?.truncated);
+        const newSongs = rawSongs.slice().reverse();
         const previousFileIds = new Set(state.songs.map((s) => s.file_id).filter(Boolean));
         const activeSong = getCurrentSong();
         const activeSongId = getSongIdentity(activeSong);
@@ -2869,6 +3313,7 @@ async function refreshCatalog() {
                 // Keep active playlist/artist/custom queue intact and re-sync master catalog index
                 syncCatalogIndexFromSong(activeSong);
             }
+            syncNextIndex({ forceRecompute: true });
 
             if (!activeSong && state.songs.length > 0 && state.queueIndex === 0) {
                 updateNowPlaying(getCurrentSong());
@@ -2907,7 +3352,11 @@ async function refreshCatalog() {
                 addedCount++;
             }
         }
-        showToast(addedCount > 0 ? `Synced ${addedCount} new track${addedCount === 1 ? '' : 's'}` : 'Library up to date');
+        if (isTruncated) {
+            showToast(addedCount > 0 ? `Synced ${addedCount} new track${addedCount === 1 ? '' : 's'} (more pending)` : 'Partial sync complete — refresh again for more');
+        } else {
+            showToast(addedCount > 0 ? `Synced ${addedCount} new track${addedCount === 1 ? '' : 's'}` : 'Library up to date');
+        }
 
         setTimeout(() => {
             const currentIcon = btn.querySelector('.refresh-icon');
@@ -3044,22 +3493,24 @@ function renderTopArtistsList(events) {
         const li = document.createElement('li');
         li.className = 'top-ranked-item';
 
+        const initials = getArtistInitials(artist.name);
         let avatarHtml = '';
         if (artist.coverFileId) {
-            avatarHtml = `<img src="/api/cover?file_id=${encodeURIComponent(artist.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='${getArtistInitials(artist.name)}'">`;
+            avatarHtml = `<img src="/api/cover?file_id=${encodeURIComponent(artist.coverFileId)}" alt="" data-cover-fallback="initials">`;
         } else {
-            avatarHtml = `<span style="font-size:11px; font-weight:700;">${getArtistInitials(artist.name)}</span>`;
+            avatarHtml = `<span style="font-size:11px; font-weight:700;">${escapeHtml(initials)}</span>`;
         }
 
         li.innerHTML = `
             <div class="rank-badge">${idx + 1}</div>
             <div class="top-item-thumb circle">${avatarHtml}</div>
             <div class="top-item-info">
-                <span class="top-item-name">${artist.name}</span>
+                <span class="top-item-name">${escapeHtml(artist.name)}</span>
                 <span class="top-item-sub">${artist.count} play${artist.count === 1 ? '' : 's'}</span>
             </div>
             <div class="top-item-stat">${Math.round(artist.time / 60)}m</div>
         `;
+        bindCoverFallback(li, '', initials);
 
         li.addEventListener('click', () => {
             const foundArtist = getArtistsList().find((a) => a.name === artist.name);
@@ -3102,22 +3553,24 @@ function renderTopSongsList(events) {
         const li = document.createElement('li');
         li.className = 'top-ranked-item';
 
+        const statFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
         let thumbHtml = '';
         if (song.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="stat">`;
         } else {
-            thumbHtml = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = statFallbackSvg;
         }
 
         li.innerHTML = `
             <div class="rank-badge">${idx + 1}</div>
             <div class="top-item-thumb">${thumbHtml}</div>
             <div class="top-item-info">
-                <span class="top-item-name">${song.title}</span>
-                <span class="top-item-sub">${song.performer}</span>
+                <span class="top-item-name">${escapeHtml(song.title)}</span>
+                <span class="top-item-sub">${escapeHtml(song.performer)}</span>
             </div>
             <div class="top-item-stat">${song.count} plays</div>
         `;
+        bindCoverFallback(li, statFallbackSvg);
 
         li.addEventListener('click', () => {
             const songIndex = state.songs.findIndex((s) => s.file_id === song.songId || s.title === song.title);
@@ -3161,22 +3614,24 @@ function renderTopAlbumsList(events) {
         const li = document.createElement('li');
         li.className = 'top-ranked-item';
 
+        const statFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
         let thumbHtml = '';
         if (album.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(album.coverFileId)}" alt="">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(album.coverFileId)}" alt="" data-cover-fallback="stat">`;
         } else {
-            thumbHtml = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = statFallbackSvg;
         }
 
         li.innerHTML = `
             <div class="rank-badge">${idx + 1}</div>
             <div class="top-item-thumb">${thumbHtml}</div>
             <div class="top-item-info">
-                <span class="top-item-name">${album.name}</span>
-                <span class="top-item-sub">${album.artist}</span>
+                <span class="top-item-name">${escapeHtml(album.name)}</span>
+                <span class="top-item-sub">${escapeHtml(album.artist)}</span>
             </div>
             <div class="top-item-stat">${album.count} tracks</div>
         `;
+        bindCoverFallback(li, statFallbackSvg);
 
         fragment.appendChild(li);
     });
@@ -3228,41 +3683,18 @@ function renderActivityVisualization(events) {
     });
     elements.activityChartBars.appendChild(fragment);
 
-    renderGenreBreakdown(events);
+    renderGenreBreakdown();
 }
 
-function renderGenreBreakdown(events) {
+function renderGenreBreakdown() {
     if (!elements.genreBarsContainer) return;
     elements.genreBarsContainer.innerHTML = '';
-
-    const genres = [
-        { name: 'Pop & Grooves', count: Math.ceil(events.length * 0.42) },
-        { name: 'Electronic / Ambient', count: Math.ceil(events.length * 0.28) },
-        { name: 'Indie & Alternative', count: Math.ceil(events.length * 0.18) },
-        { name: 'Hip-Hop & R&B', count: Math.ceil(events.length * 0.12) }
-    ];
-
-    const total = events.length || 1;
-
-    // Bolt Optimization: Batch DOM appends via DocumentFragment to reduce layout reflows.
-    const fragment = document.createDocumentFragment();
-
-    genres.forEach((g) => {
-        const pct = Math.min(Math.round((g.count / total) * 100), 100);
-
-        const row = document.createElement('div');
-        row.className = 'genre-bar-row';
-        row.innerHTML = `
-            <span class="genre-name">${g.name}</span>
-            <div class="genre-track">
-                <div class="genre-fill" style="width: ${pct}%;"></div>
-            </div>
-            <span class="genre-pct">${pct}%</span>
-        `;
-
-        fragment.appendChild(row);
-    });
-    elements.genreBarsContainer.appendChild(fragment);
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const msg = document.createElement('p');
+        msg.style.cssText = 'color: var(--ink-faint); font-size: 12px; margin: 0;';
+        msg.textContent = 'Genre metadata is not available for this library.';
+        elements.genreBarsContainer.appendChild(msg);
+    }
 }
 
 function renderMilestones(events) {
@@ -3537,6 +3969,7 @@ function performSearch(query) {
         infoDiv.appendChild(durationSpan);
 
         li.innerHTML = `<div class="song-thumb-wrapper">${thumbHtml}</div>`;
+        bindCoverFallback(li, SONG_THUMB_FALLBACK_HTML);
         li.appendChild(infoDiv);
 
         const selectResult = () => {
@@ -3609,23 +4042,25 @@ function renderRecentHistory(events) {
         const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 
+        const histFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
         let thumbHtml = '';
         if (item.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(item.coverFileId)}" alt="">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(item.coverFileId)}" alt="" data-cover-fallback="history">`;
         } else {
-            thumbHtml = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = histFallbackSvg;
         }
 
         li.innerHTML = `
             <div class="history-item-left">
                 <div class="history-item-thumb">${thumbHtml}</div>
                 <div class="history-item-meta">
-                    <span class="history-item-title">${item.title}</span>
-                    <span class="history-item-artist">${item.performer}</span>
+                    <span class="history-item-title">${escapeHtml(item.title)}</span>
+                    <span class="history-item-artist">${escapeHtml(item.performer)}</span>
                 </div>
             </div>
-            <div class="history-item-time">${dateStr}, ${timeStr}</div>
+            <div class="history-item-time">${escapeHtml(dateStr)}, ${escapeHtml(timeStr)}</div>
         `;
+        bindCoverFallback(li, histFallbackSvg);
 
         li.addEventListener('click', () => {
             const songIndex = state.songs.findIndex((s) => s.file_id === item.songId || s.title === item.title);
@@ -3910,11 +4345,31 @@ function bindEvents() {
     }
 
     if (elements.plOfflineBtn) {
-        elements.plOfflineBtn.hidden = true;
-        elements.plOfflineBtn.classList?.add?.('device-hidden-legacy');
-        elements.plOfflineBtn.setAttribute?.('aria-hidden', 'true');
+        elements.plOfflineBtn.addEventListener('click', () => {
+            const pl = getActivePlaylist();
+            if (!pl) return;
+            pl.isOffline = !pl.isOffline;
+            savePlaylists();
+            if (elements.plOfflineBtn) {
+                elements.plOfflineBtn.classList.toggle('active', pl.isOffline);
+                elements.plOfflineBtn.setAttribute('aria-pressed', String(pl.isOffline));
+            }
+            if (elements.plOfflineLabel) elements.plOfflineLabel.textContent = pl.isOffline ? 'Downloaded' : 'Offline';
+            if (pl.isOffline) {
+                showToast(`Caching "${pl.title}" for offline listening...`);
+                syncOfflinePlaylists({ download: true }).then((summary) => {
+                    if (summary.total > 0) {
+                        showToast(`Cached ${summary.cached}/${summary.total} tracks in "${pl.title}"`);
+                    } else {
+                        showToast('Playlist marked for offline caching');
+                    }
+                });
+            } else {
+                syncOfflinePlaylists({ download: false });
+                showToast('Removed from offline storage');
+            }
+        });
     }
-
     if (elements.plAddSongsBtn) {
         elements.plAddSongsBtn.addEventListener('click', () => {
             openAddSongsModal();
@@ -3944,20 +4399,18 @@ function bindEvents() {
             const pl = getActivePlaylist();
             if (!pl) return;
             const lines = [pl.title || 'Untitled Playlist'];
-            (pl.songs || []).forEach((song, idx) => {
-                const title = song.title || 'Untitled';
-                const artist = song.performer || 'Unknown Artist';
-                lines.push(`${idx + 1}. ${title} — ${artist} (${formatDuration(song.duration)})`);
+            (pl.songs || []).forEach((s, idx) => {
+                lines.push(`${idx + 1}. ${s.title || 'Untitled'} — ${s.performer || 'Unknown Artist'} (${formatDuration(s.duration)})`);
             });
-            const tracklistText = lines.join('\n');
+            const shareText = lines.join('\n');
             if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-                navigator.clipboard.writeText(tracklistText).then(() => {
+                navigator.clipboard.writeText(shareText).then(() => {
                     showToast('Playlist tracklist copied to clipboard!');
                 }).catch(() => {
-                    showToast('Unable to copy playlist tracklist');
+                    showToast(`Could not copy "${pl.title || 'Playlist'}"`);
                 });
             } else {
-                showToast('Clipboard unavailable in this browser');
+                showToast(`Clipboard unavailable for "${pl.title || 'Playlist'}"`);
             }
         });
     }
@@ -4063,35 +4516,37 @@ function bindEvents() {
     });
     elements.audio.addEventListener('playing', () => {
         consecutivePlaybackErrors = 0;
-        retriedCurrentAttempt = false;
-        if (stallTimerId !== null) {
-            clearTimeout(stallTimerId);
-            stallTimerId = null;
-        }
+        streamRetryCount = 0;
+        clearStallTimer();
+        setBufferingState(false);
         updatePlayButton();
-    });
-    elements.audio.addEventListener('canplay', () => {
-        if (stallTimerId !== null) {
-            clearTimeout(stallTimerId);
-            stallTimerId = null;
-        }
     });
     elements.audio.addEventListener('waiting', handleAudioStall);
     elements.audio.addEventListener('stalled', handleAudioStall);
-    elements.audio.addEventListener('error', handleAudioError);
+    elements.audio.addEventListener('canplay', () => {
+        clearStallTimer();
+        setBufferingState(false);
+    });
     elements.audio.addEventListener('pause', () => {
-        if (stallTimerId !== null) {
-            clearTimeout(stallTimerId);
-            stallTimerId = null;
-        }
+        clearStallTimer();
+        setBufferingState(false);
         updatePlayButton();
         cancelProgressLoop();
     });
+    elements.audio.addEventListener('error', handleAudioError);
     elements.audio.addEventListener('ended', handleTrackEnded);
-    elements.audio.addEventListener('timeupdate', updateProgress);
-    elements.audio.addEventListener('loadedmetadata', updateProgress);
-    elements.audio.addEventListener('durationchange', updateProgress);
-    elements.audio.addEventListener('seeked', updateProgress);
+    elements.audio.addEventListener('canplaythrough', () => {
+        hasActiveCanPlayThrough = true;
+        setBufferingState(false);
+        maybePreloadNextTrack();
+    });
+    elements.audio.addEventListener('timeupdate', () => {
+        updateProgress();
+        maybePreloadNextTrack();
+    });
+    elements.audio.addEventListener('loadedmetadata', () => updateProgress({ force: true }));
+    elements.audio.addEventListener('durationchange', () => updateProgress({ force: true }));
+    elements.audio.addEventListener('seeked', () => updateProgress({ force: true }));
 
     // Global Search Event Listeners
     if (elements.searchButton) {
