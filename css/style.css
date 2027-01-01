@@ -1536,11 +1536,12 @@ html, body {
     align-items: center;
     justify-content: flex-end;
     gap: 4px;
-    opacity: 0.4;
+    opacity: 0.78;
     transition: opacity 0.15s ease;
 }
 
-.pl-track-item:hover .track-actions-cell {
+.pl-track-item:hover .track-actions-cell,
+.pl-track-item:focus-within .track-actions-cell {
     opacity: 1;
 }
 

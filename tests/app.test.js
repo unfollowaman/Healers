@@ -1645,8 +1645,11 @@ test('hamburger SVG lines are ordered top, middle, bottom for accurate open cros
   assert.ok(!deviceCss.includes('#hamburger-button.is-open line:nth-child'), 'Should target .line-top/.line-middle/.line-bottom without fragile nth-child overrides');
 });
 
-test('moveQueueSong reorders state.songs and keeps state.currentIndex synchronized', () => {
+test('moveQueueSong reorders state.queue and keeps state.queueIndex and state.currentIndex synchronized without mutating state.songs', () => {
   const originalSongs = state.songs;
+  const originalQueue = state.queue;
+  const originalQueueIndex = state.queueIndex;
+  const originalQueueSource = state.queueSource;
   const originalIndex = state.currentIndex;
   const originalQueueOpen = state.isQueueOpen;
 
@@ -1658,24 +1661,31 @@ test('moveQueueSong reorders state.songs and keeps state.currentIndex synchroniz
       { file_id: 'f3', title: 'Track C', performer: 'Artist 3', duration: 300 },
       { file_id: 'f4', title: 'Track D', performer: 'Artist 4', duration: 400 }
     ];
-    state.currentIndex = 1; // Track B
+    state.queue = [...state.songs];
+    state.queueSource = 'catalog';
+    state.queueIndex = 1; // Track B
+    state.currentIndex = 1;
 
     // Moving currently playing song (1 -> 3)
     assert.strictEqual(moveQueueSong(1, 3), true);
-    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Track A', 'Track C', 'Track D', 'Track B']);
-    assert.strictEqual(state.currentIndex, 3);
+    assert.deepStrictEqual(state.queue.map((s) => s.title), ['Track A', 'Track C', 'Track D', 'Track B']);
+    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Track A', 'Track B', 'Track C', 'Track D']);
+    assert.strictEqual(state.queueIndex, 3);
+    assert.strictEqual(state.currentIndex, 1);
 
-    // Moving a song before currentIndex to the same or later position (0 -> 3)
-    state.currentIndex = 1; // Track C
+    // Moving a song before queueIndex to the same or later position (0 -> 3)
+    state.queueIndex = 1; // Track C
     assert.strictEqual(moveQueueSong(0, 3), true);
-    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Track C', 'Track D', 'Track B', 'Track A']);
-    assert.strictEqual(state.currentIndex, 0);
-
-    // Moving a later song before currentIndex (3 -> 0)
-    state.currentIndex = 1; // Track D
-    assert.strictEqual(moveQueueSong(3, 0), true);
-    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Track A', 'Track C', 'Track D', 'Track B']);
+    assert.deepStrictEqual(state.queue.map((s) => s.title), ['Track C', 'Track D', 'Track B', 'Track A']);
+    assert.strictEqual(state.queueIndex, 0);
     assert.strictEqual(state.currentIndex, 2);
+
+    // Moving a later song before queueIndex (3 -> 0)
+    state.queueIndex = 1; // Track D
+    assert.strictEqual(moveQueueSong(3, 0), true);
+    assert.deepStrictEqual(state.queue.map((s) => s.title), ['Track A', 'Track C', 'Track D', 'Track B']);
+    assert.strictEqual(state.queueIndex, 2);
+    assert.strictEqual(state.currentIndex, 3);
 
     // Invalid / no-op moves
     assert.strictEqual(moveQueueSong(0, 0), false);
@@ -1683,6 +1693,9 @@ test('moveQueueSong reorders state.songs and keeps state.currentIndex synchroniz
     assert.strictEqual(moveQueueSong(0, 10), false);
   } finally {
     state.songs = originalSongs;
+    state.queue = originalQueue;
+    state.queueIndex = originalQueueIndex;
+    state.queueSource = originalQueueSource;
     state.currentIndex = originalIndex;
     state.isQueueOpen = originalQueueOpen;
   }
@@ -1737,6 +1750,9 @@ test('renderQueueList renders drag handle and contextual move up/down buttons', 
   const originalDoc = globalThis.document;
   const originalQueueList = elements.queueList;
   const originalSongs = state.songs;
+  const originalQueue = state.queue;
+  const originalQueueIndex = state.queueIndex;
+  const originalQueueSource = state.queueSource;
   const originalIndex = state.currentIndex;
   const originalQueueOpen = state.isQueueOpen;
 
@@ -1753,6 +1769,9 @@ test('renderQueueList renders drag handle and contextual move up/down buttons', 
       { file_id: 'q2', title: 'Beta', performer: 'B', duration: 180 },
       { file_id: 'q3', title: 'Gamma', performer: 'C', duration: 240 }
     ];
+    state.queue = [...state.songs];
+    state.queueSource = 'catalog';
+    state.queueIndex = 0;
     state.currentIndex = 0;
 
     renderQueueList();
@@ -1769,14 +1788,19 @@ test('renderQueueList renders drag handle and contextual move up/down buttons', 
     assert.strictEqual(secondRow.querySelector('.queue-move-down-btn').getAttribute('aria-label'), 'Move "Beta" down');
     assert.strictEqual(lastRow.querySelector('.queue-move-down-btn').disabled, true, 'Last row move-down must be disabled');
 
-    // Click move-up on second row ("Beta") -> swaps to index 0, shifting active "Alpha" to index 1
+    // Click move-up on second row ("Beta") -> swaps to index 0, shifting active "Alpha" to queueIndex 1 without mutating state.songs
     secondRow.querySelector('.queue-move-up-btn').listeners.click({ stopPropagation: () => {} });
-    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Beta', 'Alpha', 'Gamma']);
-    assert.strictEqual(state.currentIndex, 1);
+    assert.deepStrictEqual(state.queue.map((s) => s.title), ['Beta', 'Alpha', 'Gamma']);
+    assert.deepStrictEqual(state.songs.map((s) => s.title), ['Alpha', 'Beta', 'Gamma']);
+    assert.strictEqual(state.queueIndex, 1);
+    assert.strictEqual(state.currentIndex, 0);
   } finally {
     globalThis.document = originalDoc;
     elements.queueList = originalQueueList;
     state.songs = originalSongs;
+    state.queue = originalQueue;
+    state.queueIndex = originalQueueIndex;
+    state.queueSource = originalQueueSource;
     state.currentIndex = originalIndex;
     state.isQueueOpen = originalQueueOpen;
   }

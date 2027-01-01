@@ -706,6 +706,14 @@ body.device-ui #artists-overlay .songs-title {
     font-size: 16px;
 }
 
+body.device-ui #songs-overlay .songs-header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    gap: 10px;
+}
+
 body.device-ui #songs-overlay #songs-back-button,
 body.device-ui #playlist-overlay #playlists-back-btn,
 body.device-ui #artists-overlay #artists-back-btn {
@@ -791,12 +799,7 @@ body.device-ui .track-date-cell {
 
 body.device-ui .pl-table-header,
 body.device-ui .pl-track-item {
-    grid-template-columns: 32px 1fr 50px 60px !important;
-}
-
-body.device-ui .track-actions-cell .move-up-btn,
-body.device-ui .track-actions-cell .move-down-btn {
-    display: none !important;
+    grid-template-columns: 28px minmax(0, 1fr) 42px 84px !important;
 }
 
 /* Scrollbars */
@@ -824,21 +827,23 @@ body.device-ui .device-settings-view {
 }
 
 body.device-ui #refresh-songs-btn {
-    width: 100%;
-    height: 44px;
+    width: auto;
+    height: 32px;
+    padding: 0 12px;
+    flex-shrink: 0;
     border-radius: 999px;
     background: var(--dv-raised);
     border: none;
     color: var(--dv-text);
-    font-size: 14px;
+    font-size: 12px;
     font-weight: 500;
     font-family: inherit;
     box-shadow: 0 3px 6px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.07);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    margin-left: 0;
+    gap: 6px;
+    margin-left: auto;
     cursor: pointer;
     transition: background 160ms ease, color 160ms ease;
 }
