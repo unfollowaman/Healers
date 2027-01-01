@@ -76,6 +76,7 @@ function toSong(update) {
 function publicSong(song) {
   return {
     file_id: song.file_id,
+    file_unique_id: song.file_unique_id || song.file_id,
     title: song.title,
     performer: song.performer,
     duration: song.duration,

@@ -26,6 +26,12 @@
 
         var generatedCoverCache = new Map();
         var currentToken = 0;
+        var loadedCoverUrl = null;
+        var loadedCoverArtwork = null;
+        var inFlightCoverUrl = null;
+        var inFlightMetaSignature = '';
+        var pendingCoverTarget = null;
+        var lastMetaSignature = '';
 
         function getTitleHue(title) {
             var hash = 0;
@@ -94,6 +100,36 @@
                 return;
             }
 
+            var coverImg = albumArtPlaceholder ? albumArtPlaceholder.querySelector('img') : null;
+            var coverSrc = coverImg ? coverImg.getAttribute('src') : null;
+            var absUrl = coverSrc ? new URL(coverSrc, window.location.href).href : null;
+            var metaSignature = titleText + '\n' + (artistText || 'Unknown Artist') + '\n' + (absUrl || '');
+
+            if (metaSignature === lastMetaSignature) {
+                return;
+            }
+
+            if (absUrl && absUrl === inFlightCoverUrl && metaSignature === inFlightMetaSignature) {
+                return;
+            }
+
+            if (absUrl && absUrl === loadedCoverUrl && loadedCoverArtwork) {
+                lastMetaSignature = metaSignature;
+                try {
+                    if (window.MediaMetadata) {
+                        navigator.mediaSession.metadata = new MediaMetadata({
+                            title: titleText,
+                            artist: artistText || 'Unknown Artist',
+                            album: 'Healers',
+                            artwork: loadedCoverArtwork
+                        });
+                    }
+                } catch (err) {
+                    console.warn('MediaSession metadata set error:', err);
+                }
+                return;
+            }
+
             var defaultArtwork = generateDefaultArtwork(titleText);
             var token = ++currentToken;
 
@@ -110,38 +146,76 @@
                 console.warn('MediaSession metadata set error:', err);
             }
 
-            var coverImg = albumArtPlaceholder ? albumArtPlaceholder.querySelector('img') : null;
-            var coverSrc = coverImg ? coverImg.getAttribute('src') : null;
-
-            if (coverSrc) {
-                var absUrl = new URL(coverSrc, window.location.href).href;
-                var img = new Image();
-                img.onload = function () {
-                    if (token !== currentToken) return;
-                    var w = img.naturalWidth || 512;
-                    var h = img.naturalHeight || 512;
-                    var type = 'image/jpeg';
-                    if (absUrl.toLowerCase().indexOf('.png') !== -1) type = 'image/png';
-                    else if (absUrl.toLowerCase().indexOf('.webp') !== -1) type = 'image/webp';
-
-                    try {
-                        if (window.MediaMetadata) {
-                            navigator.mediaSession.metadata = new MediaMetadata({
-                                title: titleText,
-                                artist: artistText || 'Unknown Artist',
-                                album: 'Healers',
-                                artwork: [{ src: absUrl, sizes: w + 'x' + h, type: type }]
-                            });
-                        }
-                    } catch (err) {
-                        console.warn('MediaSession metadata upgrade error:', err);
-                    }
-                };
-                img.onerror = function () {
-                    // On error, default artwork is already set
-                };
-                img.src = absUrl;
+            if (!absUrl) {
+                lastMetaSignature = metaSignature;
+                inFlightCoverUrl = null;
+                inFlightMetaSignature = '';
+                pendingCoverTarget = null;
+                return;
             }
+
+            if (absUrl === inFlightCoverUrl) {
+                inFlightMetaSignature = metaSignature;
+                pendingCoverTarget = {
+                    token: token,
+                    title: titleText,
+                    artist: artistText || 'Unknown Artist',
+                    signature: metaSignature
+                };
+                return;
+            }
+
+            inFlightCoverUrl = absUrl;
+            inFlightMetaSignature = metaSignature;
+            pendingCoverTarget = {
+                token: token,
+                title: titleText,
+                artist: artistText || 'Unknown Artist',
+                signature: metaSignature
+            };
+            var img = new Image();
+            img.onload = function () {
+                var target = pendingCoverTarget;
+                if (inFlightCoverUrl === absUrl) {
+                    inFlightCoverUrl = null;
+                    inFlightMetaSignature = '';
+                    pendingCoverTarget = null;
+                }
+                var w = img.naturalWidth || 512;
+                var h = img.naturalHeight || 512;
+                var type = 'image/jpeg';
+                if (absUrl.toLowerCase().indexOf('.png') !== -1) type = 'image/png';
+                else if (absUrl.toLowerCase().indexOf('.webp') !== -1) type = 'image/webp';
+
+                var artwork = [{ src: absUrl, sizes: w + 'x' + h, type: type }];
+                loadedCoverUrl = absUrl;
+                loadedCoverArtwork = artwork;
+
+                if (!target || target.token !== currentToken) return;
+                lastMetaSignature = target.signature;
+
+                try {
+                    if (window.MediaMetadata) {
+                        navigator.mediaSession.metadata = new MediaMetadata({
+                            title: target.title,
+                            artist: target.artist,
+                            album: 'Healers',
+                            artwork: artwork
+                        });
+                    }
+                } catch (err) {
+                    console.warn('MediaSession metadata upgrade error:', err);
+                }
+            };
+            img.onerror = function () {
+                if (inFlightCoverUrl === absUrl) {
+                    inFlightCoverUrl = null;
+                    inFlightMetaSignature = '';
+                    pendingCoverTarget = null;
+                }
+                // On error, default artwork is already set
+            };
+            img.src = absUrl;
         }
 
         var debounceTimer = null;

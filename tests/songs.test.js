@@ -254,7 +254,7 @@ test('handler - refresh uses atomic NX PX lock, returns JSON object contract, re
     delete process.env.REFRESH_SECRET;
   }
 
-  // 5. Normal GET /api/songs -> returns array with shorter cache headers
+  // 5. Normal GET /api/songs -> returns array with shorter cache headers and stable file_unique_id
   {
     telegramCalled = false;
     const req = { method: 'GET', query: {}, headers: {} };
@@ -266,6 +266,7 @@ test('handler - refresh uses atomic NX PX lock, returns JSON object contract, re
     assert.strictEqual(telegramCalled, false);
     assert.strictEqual(Array.isArray(res.body), true);
     assert.strictEqual(res.headers['cache-control'], 'public, s-maxage=60, stale-while-revalidate=120');
+    assert.strictEqual(res.body[0].file_unique_id, 's1');
   }
 
   // 6. Bounded pagination caps getUpdates at 10 pages and flags truncated: true
