@@ -6,6 +6,10 @@ const stringCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
 
 export const state = {
     songs: [],
+    queue: [],
+    queueIndex: -1,
+    queueSource: 'catalog', // 'catalog' | 'playlist' | 'artist' | 'custom'
+    queueSourceId: null,
     currentIndex: -1,
     isSeeking: false,
     isMoreOpen: false,
@@ -241,7 +245,7 @@ export function recordPlayedSong(song) {
     }
     recentPlayed.push(id);
 
-    const catalogLen = state.songs.length || 1;
+    const catalogLen = getActiveQueue().length || 1;
     const windowSize = Math.max(1, Math.min(10, Math.floor(catalogLen / 2)));
     while (recentPlayed.length > windowSize) {
         recentPlayed.shift();
@@ -249,8 +253,8 @@ export function recordPlayedSong(song) {
 }
 
 export function pickShuffleNextIndex() {
-    const catalog = state.songs;
-    const len = catalog.length;
+    const queue = getActiveQueue();
+    const len = queue.length;
     if (!len) return -1;
     if (len === 1) return 0;
 
@@ -261,7 +265,7 @@ export function pickShuffleNextIndex() {
 
     let eligibleIndices = [];
     for (let i = 0; i < len; i++) {
-        const id = catalog[i].file_unique_id || catalog[i].file_id;
+        const id = queue[i].file_unique_id || queue[i].file_id;
         if (!recentSet.has(id)) {
             eligibleIndices.push(i);
         }
@@ -269,7 +273,7 @@ export function pickShuffleNextIndex() {
 
     if (eligibleIndices.length === 0) {
         for (let i = 0; i < len; i++) {
-            const id = catalog[i].file_unique_id || catalog[i].file_id;
+            const id = queue[i].file_unique_id || queue[i].file_id;
             if (id !== currentId) {
                 eligibleIndices.push(i);
             }
@@ -277,7 +281,8 @@ export function pickShuffleNextIndex() {
     }
 
     if (eligibleIndices.length === 0) {
-        return state.currentIndex >= 0 ? state.currentIndex : 0;
+        const activeIdx = getActiveQueueIndex();
+        return activeIdx >= 0 ? activeIdx : 0;
     }
 
     const pickedEligibleIndex = randomInt(eligibleIndices.length);
@@ -336,7 +341,56 @@ export function getSongThumbHtml(song, isActive, isPlaying) {
     }
 }
 
+function getSongIdentity(song) {
+    if (!song) return null;
+    return song.file_id || song.file_unique_id || null;
+}
+
+function findCatalogIndex(song) {
+    if (!song || !Array.isArray(state.songs)) return -1;
+    if (song.file_id) {
+        const byId = state.songs.findIndex((s) => s.file_id === song.file_id);
+        if (byId !== -1) return byId;
+    }
+    if (song.file_unique_id) {
+        const byUid = state.songs.findIndex((s) => s.file_unique_id === song.file_unique_id);
+        if (byUid !== -1) return byUid;
+    }
+    return state.songs.indexOf(song);
+}
+
+function getActiveQueue() {
+    if (Array.isArray(state.queue) && state.queue.length > 0) {
+        return state.queue;
+    }
+    return state.queueSource === 'catalog' ? state.songs : state.queue;
+}
+
+function getActiveQueueIndex() {
+    if (Array.isArray(state.queue) && state.queue.length > 0) {
+        return state.queueIndex;
+    }
+    return state.currentIndex;
+}
+
+function ensureQueueInitialized() {
+    if (!Array.isArray(state.queue)) {
+        state.queue = [];
+    }
+    if (state.queue.length === 0 && state.songs.length > 0 && state.queueSource === 'catalog') {
+        state.queue = [...state.songs];
+        state.queueIndex = state.currentIndex;
+    }
+}
+
+function syncCatalogIndexFromSong(song) {
+    state.currentIndex = findCatalogIndex(song);
+}
+
 function getCurrentSong() {
+    if (Array.isArray(state.queue) && state.queue.length > 0 && state.queueIndex >= 0 && state.queueIndex < state.queue.length) {
+        return state.queue[state.queueIndex] || null;
+    }
     return state.songs[state.currentIndex] || null;
 }
 
@@ -370,6 +424,9 @@ export function getPlayerSnapshot() {
         volume: state.isMuted ? 0 : (Number.isFinite(state.volume) ? state.volume : 1),
         isMuted: Boolean(state.isMuted),
         currentIndex: state.currentIndex,
+        queueIndex: getActiveQueueIndex(),
+        queueLength: getActiveQueue().length,
+        queueSource: state.queueSource,
         songCount: Array.isArray(state.songs) ? state.songs.length : 0
     };
 }
@@ -875,8 +932,10 @@ export function renderArtistTracks(artist) {
 
 function playSongFromArtist(artist, index) {
     if (!artist || !artist.songs || index < 0 || index >= artist.songs.length) return;
-    state.songs = [...artist.songs];
-    startSong(index);
+    state.queue = [...artist.songs];
+    state.queueSource = 'artist';
+    state.queueSourceId = artist.name;
+    startQueueIndex(index);
 }
 
 function playArtistSongs(artist, isShuffle = false) {
@@ -884,46 +943,67 @@ function playArtistSongs(artist, isShuffle = false) {
         showToast('Artist has no songs to play.');
         return;
     }
-    state.songs = [...artist.songs];
+    state.queue = [...artist.songs];
+    state.queueSource = 'artist';
+    state.queueSourceId = artist.name;
 
     if (isShuffle) {
         state.isShuffle = true;
         if (elements.shuffleButton) elements.shuffleButton.classList.add('active');
-        const startIdx = randomInt(state.songs.length);
-        startSong(startIdx);
+        const startIdx = randomInt(state.queue.length);
+        startQueueIndex(startIdx);
         showToast(`Shuffling "${artist.name}"`);
         notifyStateChange('shuffle');
     } else {
-        startSong(0);
+        startQueueIndex(0);
         showToast(`Playing "${artist.name}"`);
     }
 }
 
 function addArtistSongsToQueue(artist) {
     if (!artist || !artist.songs || artist.songs.length === 0) return;
+    ensureQueueInitialized();
     // Bolt Optimization: Pre-populate a Set of existing file_ids to make track existence checks O(1) instead of O(N) array linear scans.
-    const existingFileIds = new Set((state.songs || []).map((s) => s.file_id));
+    const existingFileIds = new Set(state.queue.map((s) => s.file_id));
     let addedCount = 0;
     artist.songs.forEach((s) => {
         if (!existingFileIds.has(s.file_id)) {
-            state.songs.push(s);
+            state.queue.push(s);
             existingFileIds.add(s.file_id);
             addedCount++;
         }
     });
+    if (addedCount > 0 && state.queueSource === 'catalog') {
+        state.queueSource = 'custom';
+        state.queueSourceId = null;
+    }
     if (state.isQueueOpen) renderQueueList();
     notifyStateChange('queue');
-    showToast(`Added ${artist.songs.length} track(s) by ${artist.name} to queue`);
+    showToast(
+        addedCount > 0
+            ? `Added ${addedCount} track${addedCount === 1 ? '' : 's'} by ${artist.name} to queue`
+            : `All tracks by ${artist.name} are already in queue`
+    );
 }
 
 function addSongToQueue(song) {
     if (!song) return;
-    if (!state.songs.some((existing) => existing.file_id === song.file_id)) {
-        state.songs.push(song);
+    ensureQueueInitialized();
+    const exists = state.queue.some((existing) => existing.file_id === song.file_id);
+    if (!exists) {
+        state.queue.push(song);
+        if (state.queueSource === 'catalog') {
+            state.queueSource = 'custom';
+            state.queueSourceId = null;
+        }
     }
     if (state.isQueueOpen) renderQueueList();
     notifyStateChange('queue');
-    showToast(`Added "${song.title || 'Track'}" to queue`);
+    showToast(
+        exists
+            ? `"${song.title || 'Track'}" is already in queue`
+            : `Added "${song.title || 'Track'}" to queue`
+    );
 }
 
 function showArtistContextMenu(e, artist) {
@@ -1094,16 +1174,14 @@ function loadPlayHistory() {
     try {
         const saved = localStorage.getItem('murex_play_history');
         if (saved) {
-            state.playHistory = JSON.parse(saved);
+            const parsed = JSON.parse(saved);
+            state.playHistory = Array.isArray(parsed) ? parsed : [];
+        } else {
+            state.playHistory = [];
         }
     } catch (err) {
         console.warn('Error loading play history:', err);
         state.playHistory = [];
-    }
-
-    // Seed realistic initial play history if empty to show rich insights right away
-    if (!state.playHistory || state.playHistory.length === 0) {
-        seedInitialPlayHistory();
     }
 }
 
@@ -1116,36 +1194,12 @@ function savePlayHistory() {
     }
 }
 
-function seedInitialPlayHistory() {
-    if (!state.songs || state.songs.length === 0) return;
-    const history = [];
-    const now = Date.now();
-    const DAY = 24 * 60 * 60 * 1000;
-
-    // Generate 35 listening events across the past 30 days
-    for (let i = 0; i < 35; i++) {
-        const songIndex = (i * 3 + (i % 2)) % state.songs.length;
-        const song = state.songs[songIndex];
-        const daysAgo = (35 - i) * 0.8;
-        const timestamp = now - Math.floor(daysAgo * DAY) - Math.floor(Math.random() * 3600000 * 8);
-
-        history.push({
-            songId: song.file_id || `song_${songIndex}`,
-            title: song.title || 'Untitled Track',
-            performer: song.performer || 'Unknown Artist',
-            album: 'Single',
-            duration: song.duration || 210,
-            coverFileId: song.coverFileId || null,
-            timestamp: timestamp
-        });
-    }
-
-    state.playHistory = history;
-    savePlayHistory();
-}
-
 function logPlayEvent(song) {
     if (!song) return;
+    // Skip localStorage writes while the Stats view is hidden/disabled
+    if (!elements.statsOverlay || elements.statsOverlay.classList?.contains('device-hidden-legacy')) {
+        return;
+    }
     const playEvent = {
         songId: song.file_id || `song_${Date.now()}`,
         title: song.title || 'Untitled Track',
@@ -1472,12 +1526,9 @@ export function renderPlaylistDetail() {
     if (elements.plDeleteBtn) elements.plDeleteBtn.setAttribute('aria-label', `Delete playlist "${pl.title || 'Playlist'}"`);
 
     if (elements.plOfflineBtn) {
-        elements.plOfflineBtn.classList.toggle('active', !!pl.isOffline);
-        elements.plOfflineBtn.setAttribute('aria-pressed', String(!!pl.isOffline));
-        elements.plOfflineBtn.setAttribute('aria-label', `${pl.isOffline ? 'Remove download' : 'Download'} playlist "${pl.title || 'Playlist'}"`);
-    }
-    if (elements.plOfflineLabel) {
-        elements.plOfflineLabel.textContent = pl.isOffline ? 'Downloaded' : 'Offline';
+        elements.plOfflineBtn.hidden = true;
+        elements.plOfflineBtn.classList?.add?.('device-hidden-legacy');
+        elements.plOfflineBtn.setAttribute?.('aria-hidden', 'true');
     }
 
     renderPlaylistTracks();
@@ -1586,6 +1637,12 @@ export function renderPlaylistTracks() {
             thumbHtml = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
         }
 
+    const canReorder = state.playlistSortOrder === 'custom' && !state.playlistSearchQuery.trim();
+    const moveUpDisabled = !canReorder || originalIndexInPl === 0;
+    const moveDownDisabled = !canReorder || originalIndexInPl === pl.songs.length - 1;
+    const reorderTitleUp = canReorder ? 'Move Up' : 'Switch to Custom Order to reorder';
+    const reorderTitleDown = canReorder ? 'Move Down' : 'Switch to Custom Order to reorder';
+
         li.innerHTML = `
             <div class="col-num track-index">${numHtml}</div>
             <div class="col-title track-title-cell">
@@ -1599,10 +1656,10 @@ export function renderPlaylistTracks() {
             <div class="col-date track-date-cell">Added recently</div>
             <div class="col-time track-time-cell">${formatDuration(song.duration)}</div>
             <div class="col-actions track-actions-cell">
-                <button class="track-action-btn move-up-btn" type="button" title="Move Up" aria-label="Move &quot;${song.title || 'Track'}&quot; up" ${originalIndexInPl === 0 ? 'disabled style="opacity:0.2;"' : ''}>
+                <button class="track-action-btn move-up-btn" type="button" title="${reorderTitleUp}" aria-label="Move &quot;${song.title || 'Track'}&quot; up" ${moveUpDisabled ? 'disabled style="opacity:0.2;"' : ''}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"></polyline></svg>
                 </button>
-                <button class="track-action-btn move-down-btn" type="button" title="Move Down" aria-label="Move &quot;${song.title || 'Track'}&quot; down" ${originalIndexInPl === pl.songs.length - 1 ? 'disabled style="opacity:0.2;"' : ''}>
+                <button class="track-action-btn move-down-btn" type="button" title="${reorderTitleDown}" aria-label="Move &quot;${song.title || 'Track'}&quot; down" ${moveDownDisabled ? 'disabled style="opacity:0.2;"' : ''}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
                 </button>
                 <button class="track-action-btn danger remove-track-btn" type="button" title="Remove from playlist" aria-label="Remove &quot;${song.title || 'Track'}&quot; from playlist">
@@ -1626,19 +1683,21 @@ export function renderPlaylistTracks() {
 
         // Reorder Up
         const upBtn = li.querySelector('.move-up-btn');
-        if (upBtn && originalIndexInPl > 0) {
+        if (upBtn && !moveUpDisabled) {
             upBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                movePlaylistTrack(pl, originalIndexInPl, originalIndexInPl - 1);
+                const targetIdx = originalIndexInPl - 1;
+                movePlaylistTrack(pl, originalIndexInPl, targetIdx, targetIdx === 0 ? '.move-down-btn' : '.move-up-btn');
             });
         }
 
         // Reorder Down
         const downBtn = li.querySelector('.move-down-btn');
-        if (downBtn && originalIndexInPl < pl.songs.length - 1) {
+        if (downBtn && !moveDownDisabled) {
             downBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                movePlaylistTrack(pl, originalIndexInPl, originalIndexInPl + 1);
+                const targetIdx = originalIndexInPl + 1;
+                movePlaylistTrack(pl, originalIndexInPl, targetIdx, targetIdx === pl.songs.length - 1 ? '.move-up-btn' : '.move-down-btn');
             });
         }
 
@@ -1711,8 +1770,11 @@ function renderPlaylistRecommendations() {
 }
 
 function playSongFromPlaylist(playlist, index) {
-    state.songs = [...playlist.songs];
-    startSong(index);
+    if (!playlist || !playlist.songs || index < 0 || index >= playlist.songs.length) return;
+    state.queue = [...playlist.songs];
+    state.queueSource = 'playlist';
+    state.queueSourceId = playlist.id;
+    startQueueIndex(index);
 }
 
 function playPlaylist(playlist) {
@@ -1720,8 +1782,10 @@ function playPlaylist(playlist) {
         showToast('Playlist has no songs to play.');
         return;
     }
-    state.songs = [...playlist.songs];
-    startSong(0);
+    state.queue = [...playlist.songs];
+    state.queueSource = 'playlist';
+    state.queueSourceId = playlist.id;
+    startQueueIndex(0);
     showToast(`Playing playlist "${playlist.title}"`);
 }
 
@@ -1730,11 +1794,13 @@ function shufflePlaylist(playlist) {
         showToast('Playlist has no songs to shuffle.');
         return;
     }
-    state.songs = [...playlist.songs];
+    state.queue = [...playlist.songs];
+    state.queueSource = 'playlist';
+    state.queueSourceId = playlist.id;
     state.isShuffle = true;
     if (elements.shuffleButton) elements.shuffleButton.classList.add('active');
-    const randomIdx = randomInt(state.songs.length);
-    startSong(randomIdx);
+    const randomIdx = randomInt(state.queue.length);
+    startQueueIndex(randomIdx);
     notifyStateChange('shuffle');
     showToast(`Shuffling "${playlist.title}"`);
 }
@@ -1819,13 +1885,20 @@ function removeSongFromPlaylist(playlist, index) {
     showToast(`Removed "${removedTrack?.title || 'Track'}"`);
 }
 
-function movePlaylistTrack(playlist, fromIndex, toIndex) {
+function movePlaylistTrack(playlist, fromIndex, toIndex, focusSelector = null) {
     if (!playlist || fromIndex < 0 || toIndex < 0 || fromIndex >= playlist.songs.length || toIndex >= playlist.songs.length) return;
     const item = playlist.songs.splice(fromIndex, 1)[0];
     playlist.songs.splice(toIndex, 0, item);
     playlist.updatedAt = Date.now();
     savePlaylists();
     renderPlaylistDetail();
+    if (focusSelector && elements.plTrackList?.children) {
+        const targetRow = elements.plTrackList.children[toIndex];
+        const focusEl = targetRow && typeof targetRow.querySelector === 'function' ? targetRow.querySelector(focusSelector) : null;
+        if (focusEl && typeof focusEl.focus === 'function') {
+            focusEl.focus();
+        }
+    }
 }
 
 let previouslyFocusedElement = null;
@@ -2032,7 +2105,8 @@ function toggleQueue() {
 }
 
 export function moveQueueSong(fromIndex, toIndex, focusSelector = null) {
-    const len = state.songs.length;
+    ensureQueueInitialized();
+    const len = state.queue.length;
     if (
         !Number.isInteger(fromIndex) ||
         !Number.isInteger(toIndex) ||
@@ -2045,22 +2119,23 @@ export function moveQueueSong(fromIndex, toIndex, focusSelector = null) {
         return false;
     }
 
-    const [moved] = state.songs.splice(fromIndex, 1);
-    state.songs.splice(toIndex, 0, moved);
+    const [moved] = state.queue.splice(fromIndex, 1);
+    state.queue.splice(toIndex, 0, moved);
 
-    if (state.currentIndex === fromIndex) {
-        state.currentIndex = toIndex;
-    } else if (fromIndex < state.currentIndex && toIndex >= state.currentIndex) {
-        state.currentIndex -= 1;
-    } else if (fromIndex > state.currentIndex && toIndex <= state.currentIndex) {
-        state.currentIndex += 1;
+    if (state.queueIndex === fromIndex) {
+        state.queueIndex = toIndex;
+    } else if (fromIndex < state.queueIndex && toIndex >= state.queueIndex) {
+        state.queueIndex -= 1;
+    } else if (fromIndex > state.queueIndex && toIndex <= state.queueIndex) {
+        state.queueIndex += 1;
+    }
+
+    if (state.queueIndex >= 0 && state.queueIndex < state.queue.length) {
+        syncCatalogIndexFromSong(state.queue[state.queueIndex]);
     }
 
     if (state.isQueueOpen) {
         renderQueueList(focusSelector ? { index: toIndex, selector: focusSelector } : null);
-    }
-    if (state.isSongsOverlayOpen) {
-        renderSongsList();
     }
     notifyStateChange('queue');
     return true;
@@ -2072,11 +2147,13 @@ export function renderQueueList(focusTarget = null) {
 
     // Bolt Optimization: Batch DOM appends via DocumentFragment.
     const fragment = document.createDocumentFragment();
-    const totalSongs = state.songs.length;
+    const queue = getActiveQueue();
+    const activeQueueIndex = getActiveQueueIndex();
+    const totalSongs = queue.length;
 
-    state.songs.forEach((song, idx) => {
+    queue.forEach((song, idx) => {
         const li = document.createElement('li');
-        li.className = `queue-item ${idx === state.currentIndex ? 'active' : ''}`.trim();
+        li.className = `queue-item ${idx === activeQueueIndex ? 'active' : ''}`.trim();
         li.tabIndex = 0;
         if (typeof li.setAttribute === 'function') {
             li.setAttribute('data-index', String(idx));
@@ -2154,7 +2231,7 @@ export function renderQueueList(focusTarget = null) {
             if (e && e.target && typeof e.target.closest === 'function' && (e.target.closest('.queue-move-btn') || e.target.closest('.queue-drag-handle'))) {
                 return;
             }
-            startSong(idx);
+            startQueueIndex(idx);
         });
 
         li.addEventListener('keydown', (e) => {
@@ -2166,7 +2243,7 @@ export function renderQueueList(focusTarget = null) {
                 moveQueueSong(idx, idx + 1, '.queue-item');
             } else if ((e.key === 'Enter' || e.key === ' ') && e.target === li) {
                 e.preventDefault();
-                startSong(idx);
+                startQueueIndex(idx);
             }
         });
 
@@ -2407,11 +2484,39 @@ export function updateVolumeIcon() {
     }
 }
 
-async function startSong(index) {
-    if (index < 0 || index >= state.songs.length) return;
-    state.currentIndex = index;
-    const song = getCurrentSong();
+let playbackAttemptToken = 0;
+let retriedCurrentAttempt = false;
+let consecutivePlaybackErrors = 0;
+let retryTimerId = null;
+let stallTimerId = null;
+
+function clearPlaybackTimers() {
+    if (retryTimerId !== null) {
+        clearTimeout(retryTimerId);
+        retryTimerId = null;
+    }
+    if (stallTimerId !== null) {
+        clearTimeout(stallTimerId);
+        stallTimerId = null;
+    }
+}
+
+async function startQueueIndex(queueIndex, options = {}) {
+    ensureQueueInitialized();
+    const queue = getActiveQueue();
+    if (queueIndex < 0 || queueIndex >= queue.length) return;
+
+    const attemptToken = ++playbackAttemptToken;
+    clearPlaybackTimers();
+    retriedCurrentAttempt = false;
+    if (!options.fromErrorSkip) {
+        consecutivePlaybackErrors = 0;
+    }
+
+    state.queueIndex = queueIndex;
+    const song = queue[queueIndex];
     if (!song) return;
+    syncCatalogIndexFromSong(song);
 
     recordPlayedSong(song);
 
@@ -2421,54 +2526,143 @@ async function startSong(index) {
 
     try {
         await elements.audio.play();
-        logPlayEvent(song);
+        if (attemptToken === playbackAttemptToken) {
+            logPlayEvent(song);
+        }
     } catch (error) {
-        console.warn('Autoplay prevented or playback interrupted:', error);
+        if (attemptToken !== playbackAttemptToken) return;
+        if (error?.name === 'AbortError') {
+            return;
+        }
+        if (error?.name === 'NotAllowedError') {
+            showToast('Tap Play to start audio');
+        } else {
+            console.warn('Autoplay prevented or playback interrupted:', error);
+        }
     }
-    updatePlayButton();
-
-    if (state.isQueueOpen) {
-        renderQueueList();
+    if (attemptToken === playbackAttemptToken) {
+        updatePlayButton();
+        if (state.isQueueOpen) {
+            renderQueueList();
+        }
     }
 }
 
+async function startSong(index) {
+    if (index < 0 || index >= state.songs.length) return;
+    state.queue = [...state.songs];
+    state.queueSource = 'catalog';
+    state.queueSourceId = null;
+    await startQueueIndex(index);
+}
+
+function handleAudioError() {
+    const code = elements.audio?.error?.code || 0;
+    // MEDIA_ERR_ABORTED (1) occurs naturally during track switches/cancels
+    if (code === 1) return;
+
+    const attemptToken = playbackAttemptToken;
+    const song = getCurrentSong();
+    const queue = getActiveQueue();
+
+    clearPlaybackTimers();
+
+    // Retry once on transient network error (MEDIA_ERR_NETWORK = 2)
+    if (code === 2 && !retriedCurrentAttempt && song && elements.audio) {
+        retriedCurrentAttempt = true;
+        retryTimerId = setTimeout(() => {
+            retryTimerId = null;
+            if (attemptToken !== playbackAttemptToken) return;
+            elements.audio.src = `/api/stream?file_id=${encodeURIComponent(song.file_id)}`;
+            elements.audio.load();
+            elements.audio.play().catch((err) => {
+                if (attemptToken !== playbackAttemptToken) return;
+                if (err?.name !== 'AbortError') {
+                    console.warn('Retry playback failed:', err);
+                }
+            });
+        }, 600);
+        return;
+    }
+
+    consecutivePlaybackErrors += 1;
+    const maxSkips = Math.min(3, Math.max(1, queue.length));
+
+    if (queue.length > 1 && consecutivePlaybackErrors < maxSkips) {
+        showToast(`Skipping unavailable track: "${song?.title || 'Untitled'}"`);
+        playNext({ fromErrorSkip: true });
+    } else {
+        consecutivePlaybackErrors = 0;
+        elements.audio?.pause?.();
+        updatePlayButton();
+        showToast('Playback stopped — audio stream unavailable');
+        notifyStateChange('error');
+    }
+}
+
+function handleAudioStall() {
+    notifyStateChange('buffering');
+    if (stallTimerId !== null) return;
+    const attemptToken = playbackAttemptToken;
+    stallTimerId = setTimeout(() => {
+        stallTimerId = null;
+        if (attemptToken !== playbackAttemptToken) return;
+        if (elements.audio && !elements.audio.paused && !elements.audio.ended) {
+            showToast('Buffering slowly — check connection');
+        }
+    }, 8000);
+}
+
 function togglePlayPause() {
+    ensureQueueInitialized();
+    const queue = getActiveQueue();
+    const activeIdx = getActiveQueueIndex();
     const missingSrc = typeof elements.audio?.getAttribute === 'function'
         ? !elements.audio.getAttribute('src')
         : !elements.audio?.src;
-    if (state.songs.length > 0 && (state.currentIndex === -1 || missingSrc)) {
-        startSong(state.currentIndex >= 0 ? state.currentIndex : 0);
+    if (queue.length > 0 && (activeIdx === -1 || missingSrc)) {
+        startQueueIndex(activeIdx >= 0 ? activeIdx : 0);
         return;
     }
 
     if (elements.audio.paused) {
         elements.audio.play().catch((err) => {
+            if (err?.name === 'AbortError') return;
+            if (err?.name === 'NotAllowedError') {
+                showToast('Tap Play to start audio');
+                return;
+            }
             console.error('Play failed:', err);
+            showToast('Unable to start playback');
         });
     } else {
         elements.audio.pause();
     }
 }
 
-function playNext() {
-    if (!state.songs.length) return;
+function playNext(options = {}) {
+    const queue = getActiveQueue();
+    if (!queue.length) return;
 
-    if (state.isShuffle) {
+    if (state.isShuffle && !options.fromErrorSkip) {
         const nextIndex = pickShuffleNextIndex();
         if (nextIndex >= 0) {
-            startSong(nextIndex);
+            startQueueIndex(nextIndex, options);
         }
     } else {
-        const nextIndex = (state.currentIndex + 1) % state.songs.length;
-        startSong(nextIndex);
+        const currentIdx = getActiveQueueIndex();
+        const nextIndex = (currentIdx + 1) % queue.length;
+        startQueueIndex(nextIndex, options);
     }
 }
 
 function playPrev() {
-    if (!state.songs.length) return;
+    const queue = getActiveQueue();
+    if (!queue.length) return;
 
-    const prevIndex = (state.currentIndex - 1 + state.songs.length) % state.songs.length;
-    startSong(prevIndex);
+    const currentIdx = getActiveQueueIndex();
+    const prevIndex = (currentIdx - 1 + queue.length) % queue.length;
+    startQueueIndex(prevIndex);
 }
 
 function updatePlayButton() {
@@ -2578,13 +2772,19 @@ export async function loadSongs() {
 
         // Backend API returns oldest-first; reverse so newest song is index 0 (initial track & top of queue)
         state.songs = Array.isArray(payload) ? payload.slice().reverse() : [];
+        state.queue = [...state.songs];
+        state.queueSource = 'catalog';
+        state.queueSourceId = null;
         state.isCatalogLoaded = true;
         MurexSearch.buildIndex(state.songs);
 
         if (state.songs.length > 0) {
             state.currentIndex = 0;
+            state.queueIndex = 0;
             updateNowPlaying(getCurrentSong());
         } else {
+            state.currentIndex = -1;
+            state.queueIndex = -1;
             if (elements.nowTitle) elements.nowTitle.textContent = 'No songs found';
             if (elements.nowArtist) elements.nowArtist.textContent = 'Library empty';
             notifyStateChange('catalog');
@@ -2641,40 +2841,72 @@ async function refreshCatalog() {
             throw new Error(payload?.error || `Server error (${response.status})`);
         }
 
+        const isThrottled = response.headers?.get?.('X-Throttled') === 'true' || payload?.throttled === true;
         const newSongs = Array.isArray(payload) ? payload.slice().reverse() : [];
-        const prevCount = state.songs.length;
-        const currentFileId = getCurrentSong()?.file_id;
-        state.songs = newSongs;
-        state.isCatalogLoaded = true;
+        const previousFileIds = new Set(state.songs.map((s) => s.file_id).filter(Boolean));
+        const activeSong = getCurrentSong();
+        const activeSongId = getSongIdentity(activeSong);
 
-        MurexSearch.buildIndex(state.songs);
+        if (!isThrottled) {
+            state.songs = newSongs;
+            state.isCatalogLoaded = true;
+            MurexSearch.buildIndex(state.songs);
 
-        if (currentFileId && state.songs.length > 0) {
-            const matchedIdx = state.songs.findIndex((s) => s.file_id === currentFileId);
-            if (matchedIdx !== -1) {
-                state.currentIndex = matchedIdx;
+            if (state.queueSource === 'catalog') {
+                state.queue = [...state.songs];
+                if (activeSongId && state.queue.length > 0) {
+                    const matchedQueueIdx = state.queue.findIndex((s) => getSongIdentity(s) === activeSongId);
+                    state.queueIndex = matchedQueueIdx !== -1 ? matchedQueueIdx : 0;
+                } else {
+                    state.queueIndex = state.queue.length > 0 ? 0 : -1;
+                }
+                if (state.queueIndex >= 0) {
+                    syncCatalogIndexFromSong(state.queue[state.queueIndex]);
+                } else {
+                    state.currentIndex = -1;
+                }
+            } else {
+                // Keep active playlist/artist/custom queue intact and re-sync master catalog index
+                syncCatalogIndexFromSong(activeSong);
             }
-        }
-        if (state.currentIndex === -1 && state.songs.length > 0) {
-            state.currentIndex = 0;
-            updateNowPlaying(getCurrentSong());
-        }
-        if (state.isSearchOverlayOpen) {
-            performSearch(state.searchQuery);
-        }
 
-        if (state.isSongsOverlayOpen) renderSongsList();
-        if (state.isArtistsOverlayOpen) {
-            if (state.activeArtistName) renderArtistDetail();
-            else renderArtistsHub();
+            if (!activeSong && state.songs.length > 0 && state.queueIndex === 0) {
+                updateNowPlaying(getCurrentSong());
+            }
+            if (state.isSearchOverlayOpen) {
+                performSearch(state.searchQuery);
+            }
+
+            if (state.isSongsOverlayOpen) renderSongsList();
+            if (state.isArtistsOverlayOpen) {
+                if (state.activeArtistName) renderArtistDetail();
+                else renderArtistsHub();
+            }
+            if (state.isStatsOverlayOpen) renderStatsPage();
+            if (state.isQueueOpen) renderQueueList();
         }
-        if (state.isStatsOverlayOpen) renderStatsPage();
 
         btn.classList.remove('loading');
+
+        if (isThrottled) {
+            const currentIcon = btn.querySelector('.refresh-icon');
+            if (currentIcon) currentIcon.outerHTML = defaultIconSvg;
+            btn.setAttribute('aria-busy', 'false');
+            btn.setAttribute('aria-label', 'Refresh library');
+            btn.disabled = false;
+            showToast('Synced recently — try again in a few seconds');
+            return;
+        }
+
         const iconEl = btn.querySelector('.refresh-icon');
         if (iconEl) iconEl.outerHTML = successIconSvg;
 
-        const addedCount = Math.max(0, newSongs.length - prevCount);
+        let addedCount = 0;
+        for (const song of newSongs) {
+            if (song.file_id && !previousFileIds.has(song.file_id)) {
+                addedCount++;
+            }
+        }
         showToast(addedCount > 0 ? `Synced ${addedCount} new track${addedCount === 1 ? '' : 's'}` : 'Library up to date');
 
         setTimeout(() => {
@@ -3277,7 +3509,7 @@ function performSearch(query) {
     const fragment = document.createDocumentFragment();
 
     results.forEach(({ song }, idx) => {
-        const catalogIndex = state.songs.indexOf(song);
+        const catalogIndex = findCatalogIndex(song);
         const isActive = catalogIndex !== -1 && catalogIndex === state.currentIndex;
 
         const li = document.createElement('li');
@@ -3678,18 +3910,9 @@ function bindEvents() {
     }
 
     if (elements.plOfflineBtn) {
-        elements.plOfflineBtn.addEventListener('click', () => {
-            const pl = getActivePlaylist();
-            if (!pl) return;
-            pl.isOffline = !pl.isOffline;
-            savePlaylists();
-            if (elements.plOfflineBtn) {
-                elements.plOfflineBtn.classList.toggle('active', pl.isOffline);
-                elements.plOfflineBtn.setAttribute('aria-pressed', String(pl.isOffline));
-            }
-            if (elements.plOfflineLabel) elements.plOfflineLabel.textContent = pl.isOffline ? 'Downloaded' : 'Offline';
-            showToast(pl.isOffline ? 'Downloaded for offline listening' : 'Removed from offline storage');
-        });
+        elements.plOfflineBtn.hidden = true;
+        elements.plOfflineBtn.classList?.add?.('device-hidden-legacy');
+        elements.plOfflineBtn.setAttribute?.('aria-hidden', 'true');
     }
 
     if (elements.plAddSongsBtn) {
@@ -3719,15 +3942,22 @@ function bindEvents() {
     if (elements.plShareBtn) {
         elements.plShareBtn.addEventListener('click', () => {
             const pl = getActivePlaylist();
-            const shareText = pl ? `Check out "${pl.title}" playlist on Healers!` : 'Check out this playlist!';
-            if (navigator.clipboard) {
-                navigator.clipboard.writeText(shareText).then(() => {
-                    showToast('Playlist link copied to clipboard!');
+            if (!pl) return;
+            const lines = [pl.title || 'Untitled Playlist'];
+            (pl.songs || []).forEach((song, idx) => {
+                const title = song.title || 'Untitled';
+                const artist = song.performer || 'Unknown Artist';
+                lines.push(`${idx + 1}. ${title} — ${artist} (${formatDuration(song.duration)})`);
+            });
+            const tracklistText = lines.join('\n');
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                navigator.clipboard.writeText(tracklistText).then(() => {
+                    showToast('Playlist tracklist copied to clipboard!');
                 }).catch(() => {
-                    showToast(shareText);
+                    showToast('Unable to copy playlist tracklist');
                 });
             } else {
-                showToast(shareText);
+                showToast('Clipboard unavailable in this browser');
             }
         });
     }
@@ -3755,6 +3985,14 @@ function bindEvents() {
     if (elements.closeModalBtn) {
         elements.closeModalBtn.addEventListener('click', () => {
             closeAddSongsModal();
+        });
+    }
+
+    if (elements.addSongsModal) {
+        elements.addSongsModal.addEventListener('click', (e) => {
+            if (e.target === elements.addSongsModal) {
+                closeAddSongsModal();
+            }
         });
     }
 
@@ -3823,7 +4061,29 @@ function bindEvents() {
         updatePlayButton();
         startProgressLoop();
     });
+    elements.audio.addEventListener('playing', () => {
+        consecutivePlaybackErrors = 0;
+        retriedCurrentAttempt = false;
+        if (stallTimerId !== null) {
+            clearTimeout(stallTimerId);
+            stallTimerId = null;
+        }
+        updatePlayButton();
+    });
+    elements.audio.addEventListener('canplay', () => {
+        if (stallTimerId !== null) {
+            clearTimeout(stallTimerId);
+            stallTimerId = null;
+        }
+    });
+    elements.audio.addEventListener('waiting', handleAudioStall);
+    elements.audio.addEventListener('stalled', handleAudioStall);
+    elements.audio.addEventListener('error', handleAudioError);
     elements.audio.addEventListener('pause', () => {
+        if (stallTimerId !== null) {
+            clearTimeout(stallTimerId);
+            stallTimerId = null;
+        }
         updatePlayButton();
         cancelProgressLoop();
     });
@@ -3869,7 +4129,7 @@ function bindEvents() {
                     if (chosen && chosen.song) {
                         saveRecentSearch(state.searchQuery);
                         saveLearnedPick(state.searchQuery, chosen.song);
-                        const catalogIndex = state.songs.indexOf(chosen.song);
+                        const catalogIndex = findCatalogIndex(chosen.song);
                         if (catalogIndex !== -1) {
                             startSong(catalogIndex);
                         }

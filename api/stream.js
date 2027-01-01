@@ -32,27 +32,69 @@ export async function getTelegramFile(token, fileId) {
   return body.result;
 }
 
-function streamTelegramFile({ token, filePath, range }, res) {
+const STREAM_TIMEOUT_MS = 15000;
+
+function streamTelegramFile({ token, filePath, range, method = 'GET' }, res) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const isHead = method === 'HEAD';
     const fileUrl = new URL(`${TELEGRAM_FILE_BASE}${token}/${filePath}`);
+
     const request = https.request(fileUrl, {
-      method: 'GET',
+      method,
       headers: range ? { Range: range } : undefined
     }, (telegramResponse) => {
+      const statusCode = telegramResponse.statusCode || 200;
       const headers = { ...telegramResponse.headers };
-      headers['cache-control'] = 'private, max-age=3600';
-      headers['accept-ranges'] = headers['accept-ranges'] || 'bytes';
-      headers['content-type'] = headers['content-type'] || 'audio/mpeg';
 
       delete headers['set-cookie'];
       delete headers['content-security-policy'];
 
-      res.writeHead(telegramResponse.statusCode || 200, headers);
+      if (statusCode < 400) {
+        headers['cache-control'] = 'private, max-age=3600';
+        headers['accept-ranges'] = headers['accept-ranges'] || 'bytes';
+        headers['content-type'] = headers['content-type'] || 'audio/mpeg';
+      } else {
+        delete headers['cache-control'];
+      }
+
+      res.writeHead(statusCode, headers);
+
+      if (isHead) {
+        telegramResponse.resume?.();
+        res.end();
+        finish(resolve);
+        return;
+      }
+
+      telegramResponse.on('error', (err) => finish(reject, err));
+      telegramResponse.on('end', () => finish(resolve));
       telegramResponse.pipe(res);
-      telegramResponse.on('end', resolve);
     });
 
-    request.on('error', reject);
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        request.destroy();
+        finish(resolve);
+      }
+    };
+
+    const finish = (cb, value) => {
+      if (settled) return;
+      settled = true;
+      res.removeListener?.('close', onClientClose);
+      cb(value);
+    };
+
+    res.on?.('close', onClientClose);
+
+    request.setTimeout?.(STREAM_TIMEOUT_MS, () => {
+      const timeoutError = new Error('Upstream Telegram stream timed out.');
+      timeoutError.statusCode = 504;
+      request.destroy(timeoutError);
+    });
+
+    request.on('error', (err) => finish(reject, err));
     request.end();
   });
 }
@@ -70,15 +112,11 @@ export default async function handler(req, res) {
 
     const file = await getTelegramFile(token, fileId);
 
-    if (req.method === 'HEAD') {
-      res.setHeader('Cache-Control', 'private, max-age=3600');
-      return res.status(200).end();
-    }
-
     await streamTelegramFile({
       token,
       filePath: file.file_path,
-      range: req.headers.range
+      range: req.headers.range,
+      method: req.method
     }, res);
   } catch (error) {
     if (!res.headersSent) {

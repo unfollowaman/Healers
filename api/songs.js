@@ -7,8 +7,8 @@ export { telegramRequest };
 const UPDATE_PAGE_SIZE = 100;
 const REFRESH_COOLDOWN_MS = 30000;
 
-const CACHE_S_MAXAGE = 3600;
-const CACHE_STALE_WHILE_REVALIDATE = 86400;
+const CACHE_S_MAXAGE = 60;
+const CACHE_STALE_WHILE_REVALIDATE = 300;
 
 export function normalizeChannelId(value) {
   return String(value || '').trim();
@@ -149,8 +149,8 @@ export default async function handler(req, res) {
         const storeData = await getCatalogFromStore();
         songs = storeData.catalog;
       } else {
-        await setLastRefreshTime(now);
         songs = await discoverSongs();
+        await setLastRefreshTime(now);
       }
     } else {
       const storeData = await getCatalogFromStore();

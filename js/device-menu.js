@@ -36,9 +36,7 @@
             if (queueContainer) deviceViews.appendChild(queueContainer);
         }
 
-        if (settingsView && refreshBtn) {
-            settingsView.appendChild(refreshBtn);
-
+        if (settingsView && typeof document.createElement === 'function') {
             var modeRow = document.createElement('div');
             modeRow.className = 'device-setting-row device-setting-mode-row';
             var modeInfo = document.createElement('div');
@@ -225,6 +223,7 @@
         }
 
         var activeTabName = 'songs';
+        var tabBeforeQueue = null;
         var tabMap = {
             songs: tabSongs,
             playlists: tabPlaylists,
@@ -327,15 +326,18 @@
             var closedQueue = false;
 
             if (!isOpen) {
+                tabBeforeQueue = null;
                 openPanel(targetView);
                 return { ok: true, closedQueue: false };
             }
 
             if (queueContainer && !queueContainer.classList.contains('hidden') && queueBtn) {
                 closedQueue = true;
+                tabBeforeQueue = null;
                 queueBtn.click();
             }
 
+            tabBeforeQueue = null;
             var tabEl = tabMap[targetView];
             var tabSelected = !tabEl || tabEl.getAttribute('aria-selected') === 'true';
             if (!(activeTabName === targetView && tabSelected && isTargetViewVisible(targetView))) {
@@ -358,6 +360,7 @@
         function closePanel(options) {
             if (!panel) return;
 
+            tabBeforeQueue = null;
             if (queueContainer && !queueContainer.classList.contains('hidden') && queueBtn) {
                 queueBtn.click();
             }
@@ -459,6 +462,7 @@
         // D. Tab click handlers
         tabs.forEach(function (tab) {
             tab.addEventListener('click', function () {
+                tabBeforeQueue = null;
                 if (queueContainer && !queueContainer.classList.contains('hidden') && queueBtn) {
                     queueBtn.click();
                 }
@@ -518,14 +522,20 @@
             var queueObserver = new MutationObserver(function () {
                 var isQueueVisible = !queueContainer.classList.contains('hidden');
                 if (isQueueVisible) {
-                    if (panel && !panel.classList.contains('is-open')) {
-                        panel.classList.add('is-open');
+                    var wasOpen = Boolean(panel && panel.classList.contains('is-open'));
+                    if (!wasOpen) {
+                        tabBeforeQueue = 'songs';
+                        if (panel) panel.classList.add('is-open');
                         if (hamburgerBtn) {
                             hamburgerBtn.classList.add('is-open');
                             hamburgerBtn.setAttribute('aria-expanded', 'true');
                         }
                         document.body.classList.add('device-menu-open');
-                        panel.setAttribute('aria-hidden', 'false');
+                        if (panel) panel.setAttribute('aria-hidden', 'false');
+                    } else if (tabBeforeQueue === null) {
+                        tabBeforeQueue = (activeTabName && Object.prototype.hasOwnProperty.call(tabMap, activeTabName))
+                            ? activeTabName
+                            : 'songs';
                     }
 
                     tabs.forEach(function (t) {
@@ -544,7 +554,9 @@
                         var settingsHidden = !settingsView || settingsView.hidden;
 
                         if (songsHidden && playlistHidden && artistsHidden && settingsHidden) {
-                            switchTab('songs');
+                            var restoreTab = tabBeforeQueue || 'songs';
+                            tabBeforeQueue = null;
+                            switchTab(restoreTab);
                         }
                     }
                 }

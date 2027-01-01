@@ -46,10 +46,9 @@ This document details the internal systems, algorithms, protocols, and data stru
 
 ### `api/songs.js` — Catalog Retrieval & Sync
 - **Standard Read**: Checks Upstash Redis `murex:catalog` and returns the public song payload.
-- **Cache-Control**: `s-maxage=3600, stale-while-revalidate=86400` (on normal read); `no-store` (on refresh).
+- **Cache-Control**: `s-maxage=60, stale-while-revalidate=300` (on normal read); `no-store` (on refresh).
 - **Discovery Sync (`?refresh=1`)**:
-  - Requires `Authorization: Bearer <CRON_SECRET>`.
-  - Enforces a 30-second rate-limit cooldown (`REFRESH_COOLDOWN_MS = 30000`) tracked at `murex:refresh:lastrun`. If invoked within 30s, sets `X-Throttled: true` and returns the existing catalog.
+  - Publicly callable (no `Authorization` header required) and protected by a 30-second rate-limit cooldown (`REFRESH_COOLDOWN_MS = 30000`) tracked at `murex:refresh:lastrun` (recorded only after `discoverSongs()` succeeds). If invoked within 30s, sets `X-Throttled: true` and returns the existing catalog.
   - Queries Upstash Redis in parallel for `murex:catalog` and `murex:offset`.
   - Paginates through Telegram `getUpdates` with `limit: 100` and `allowed_updates: ['message', 'channel_post']`.
   - Validates `chat.id` against `TELEGRAM_CHANNEL_ID` (handles numeric `-100...` IDs and `@username`).
