@@ -1,14 +1,42 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { requireEnv } from './_lib/utils.js';
-import { getCatalogFromStore, saveCatalogToStore, getLastRefreshTime, setLastRefreshTime } from './_lib/catalogStore.js';
+import {
+  getCatalogFromStore,
+  saveCatalogToStore,
+  acquireRefreshLock,
+  releaseRefreshLock
+} from './_lib/catalogStore.js';
 import { telegramRequest } from './_lib/telegram.js';
 
 export { telegramRequest };
 
 const UPDATE_PAGE_SIZE = 100;
+const MAX_UPDATE_PAGES = 10;
+const SYNC_DEADLINE_MS = 20000;
 const REFRESH_COOLDOWN_MS = 30000;
 
-const CACHE_S_MAXAGE = 3600;
-const CACHE_STALE_WHILE_REVALIDATE = 86400;
+const CACHE_S_MAXAGE = 60;
+const CACHE_STALE_WHILE_REVALIDATE = 120;
+
+export function isRefreshAuthorized(req) {
+  const secret = process.env.REFRESH_SECRET;
+  if (!secret) {
+    return true;
+  }
+
+  const authHeader = req.headers?.authorization;
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    return false;
+  }
+
+  const provided = Buffer.from(authHeader.slice(7), 'utf8');
+  const expected = Buffer.from(secret, 'utf8');
+  if (provided.length !== expected.length) {
+    return false;
+  }
+
+  return timingSafeEqual(provided, expected);
+}
 
 export function normalizeChannelId(value) {
   return String(value || '').trim();
@@ -65,8 +93,11 @@ function mergeSongs(existingSongs, incomingSongs) {
   }
   for (const song of incomingSongs) {
     const key = song.file_unique_id || song.file_id;
-    if (!byUniqueId.has(key)) {
+    const existing = byUniqueId.get(key);
+    if (!existing) {
       byUniqueId.set(key, song);
+    } else if (!existing.coverFileId && song.coverFileId) {
+      byUniqueId.set(key, { ...existing, coverFileId: song.coverFileId });
     }
   }
 
@@ -84,8 +115,11 @@ async function discoverSongs() {
 
   let currentOffset = offset;
   let currentCatalog = existingCatalog;
+  let pagesFetched = 0;
+  let truncated = false;
+  const startedAt = Date.now();
 
-  while (true) {
+  while (pagesFetched < MAX_UPDATE_PAGES && (Date.now() - startedAt) < SYNC_DEADLINE_MS) {
     const updates = await telegramRequest(token, 'getUpdates', {
       offset: currentOffset,
       limit: UPDATE_PAGE_SIZE,
@@ -93,11 +127,13 @@ async function discoverSongs() {
       allowed_updates: JSON.stringify(['message', 'channel_post'])
     });
 
-    if (updates.length === 0) {
+    pagesFetched++;
+
+    if (!Array.isArray(updates) || updates.length === 0) {
       break;
     }
 
-    let batchAudioMessages = [];
+    const batchAudioMessages = [];
     let highestUpdateId = currentOffset - 1;
 
     for (const update of updates) {
@@ -115,7 +151,7 @@ async function discoverSongs() {
     const candidateNextOffset = highestUpdateId + 1;
     const mergedCatalog = mergeSongs(currentCatalog, batchAudioMessages);
 
-    // Persist this batch before acknowledging it via the next getUpdates call
+    // Atomically commit catalog and offset before acknowledging via the next getUpdates call
     await saveCatalogToStore(mergedCatalog, candidateNextOffset);
 
     currentCatalog = mergedCatalog;
@@ -124,9 +160,13 @@ async function discoverSongs() {
     if (updates.length < UPDATE_PAGE_SIZE) {
       break;
     }
+
+    if (pagesFetched >= MAX_UPDATE_PAGES || (Date.now() - startedAt) >= SYNC_DEADLINE_MS) {
+      truncated = true;
+    }
   }
 
-  return currentCatalog;
+  return { catalog: currentCatalog, truncated };
 }
 
 export default async function handler(req, res) {
@@ -140,33 +180,50 @@ export default async function handler(req, res) {
 
     let songs;
     let isThrottled = false;
+    let truncated = false;
 
     if (refresh) {
-      const now = Date.now();
-      const lastRun = await getLastRefreshTime();
+      if (!isRefreshAuthorized(req)) {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(401).json({ error: 'Unauthorized.' });
+      }
 
-      if (lastRun && (now - lastRun < REFRESH_COOLDOWN_MS)) {
+      const lockToken = `${Date.now()}:${randomUUID()}`;
+      const acquired = await acquireRefreshLock(lockToken, REFRESH_COOLDOWN_MS);
+
+      if (!acquired) {
         isThrottled = true;
         const storeData = await getCatalogFromStore();
         songs = storeData.catalog;
       } else {
-        await setLastRefreshTime(now);
-        songs = await discoverSongs();
+        try {
+          const syncResult = await discoverSongs();
+          songs = syncResult.catalog;
+          truncated = syncResult.truncated;
+        } catch (syncError) {
+          // Release lock on failure so transient Telegram errors do not enforce a 30s lockout
+          await releaseRefreshLock(lockToken);
+          throw syncError;
+        }
       }
-    } else {
-      const storeData = await getCatalogFromStore();
-      songs = storeData.catalog;
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Throttled', String(isThrottled));
+      return res.status(200).json({
+        songs: songs.map(publicSong),
+        throttled: isThrottled,
+        truncated
+      });
     }
 
-    res.setHeader('Cache-Control', refresh ? 'no-store' : `s-maxage=${CACHE_S_MAXAGE}, stale-while-revalidate=${CACHE_STALE_WHILE_REVALIDATE}`);
-    const payload = songs.map(publicSong);
-    if (refresh) {
-      payload.throttled = isThrottled;
-      res.setHeader('X-Throttled', String(isThrottled));
-    }
-    return res.status(200).json(payload);
+    const storeData = await getCatalogFromStore();
+    songs = storeData.catalog;
+
+    res.setHeader('Cache-Control', `public, s-maxage=${CACHE_S_MAXAGE}, stale-while-revalidate=${CACHE_STALE_WHILE_REVALIDATE}`);
+    return res.status(200).json(songs.map(publicSong));
   } catch (error) {
     console.error('Error handling /api/songs request:', error);
+    res.setHeader('Cache-Control', 'no-store');
     if (error.statusCode === 503) {
       return res.status(503).json({
         error: 'Catalog store unavailable',

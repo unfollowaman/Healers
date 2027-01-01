@@ -1,8 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import handler, { validateFileId, getTelegramFile } from '../api/stream.js';
-import { clearTelegramFileCache, getCachedTelegramFile, telegramHttpsAgent } from '../api/_lib/telegram.js';
+import handler, { validateFileId, getTelegramFile, buildStreamHeaders } from '../api/stream.js';
+import { resetCatalogCacheForTest } from '../api/_lib/catalogStore.js';
+import {
+  clearTelegramFileCache,
+  getCachedTelegramFile,
+  telegramHttpsAgent,
+  validateTelegramFilePath,
+  proxyTelegramFile
+} from '../api/_lib/telegram.js';
 
 function createMockStreamRes() {
   const res = new PassThrough();
@@ -41,6 +49,25 @@ function createMockStreamRes() {
   return res;
 }
 
+function setupCatalogFetch(audioIds, telegramImpl) {
+  return async (url, options = {}) => {
+    if (String(url).includes('mock-upstash.io')) {
+      const body = JSON.parse(options.body || '[]');
+      if (body[1] === 'murex:catalog') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            result: JSON.stringify(audioIds.map((id) => ({ file_id: id })))
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: '0' }) };
+    }
+    return telegramImpl(url, options);
+  };
+}
+
 function createMockHttpsRequest(responder) {
   return (url, options, cb) => {
     const req = new PassThrough();
@@ -62,7 +89,7 @@ function createMockHttpsRequest(responder) {
   };
 }
 
-test('validateFileId - valid file IDs', (t) => {
+test('validateFileId - valid file IDs', () => {
   // Valid alphanumeric and hyphenated strings between 10 and 512 characters
   assert.doesNotThrow(() => validateFileId('1234567890'));
   assert.doesNotThrow(() => validateFileId('A_valid_telegram_file_id-1234567890'));
@@ -70,7 +97,7 @@ test('validateFileId - valid file IDs', (t) => {
   assert.doesNotThrow(() => validateFileId('a'.repeat(512)));
 });
 
-test('validateFileId - missing or non-string file IDs', (t) => {
+test('validateFileId - missing or non-string file IDs', () => {
   const invalidInputs = [
     null,
     undefined,
@@ -224,7 +251,7 @@ test('getTelegramFile - missing file_path in result', async (t) => {
   );
 });
 
-test('validateFileId - invalid string formats or lengths', (t) => {
+test('validateFileId - invalid string formats or lengths', () => {
   const invalidStrings = [
     'short',               // Less than 10 chars (length 5)
     '123456789',           // 9 chars
@@ -247,21 +274,170 @@ test('validateFileId - invalid string formats or lengths', (t) => {
   }
 });
 
-test('stream handler - caches Telegram file_path across HEAD, GET, and Range requests', async (t) => {
+test('stream handler - rejects file_id not in catalog and populates HEAD metadata headers', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+  let telegramCalled = false;
+
+  t.after(() => {
+    clearTelegramFileCache();
+    resetCatalogCacheForTest();
+    process.env = originalEnv;
+    globalThis.fetch = originalFetch;
+  });
+
+  clearTelegramFileCache();
+  resetCatalogCacheForTest();
+  process.env.TELEGRAM_BOT_TOKEN = 'test_token';
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  globalThis.fetch = setupCatalogFetch(['allowed_audio_12345'], async () => {
+    telegramCalled = true;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, result: { file_path: 'music/song.mp3', file_size: 987654 } })
+    };
+  });
+
+  const res404 = createMockStreamRes();
+  await handler({ method: 'GET', query: { file_id: 'blocked_audio_12345' }, headers: {} }, res404);
+  assert.strictEqual(res404.statusCode, 404);
+  assert.strictEqual(res404.headers['cache-control'], 'no-store');
+  assert.strictEqual(telegramCalled, false);
+
+  const resHead = createMockStreamRes();
+  await handler({ method: 'HEAD', query: { file_id: 'allowed_audio_12345' }, headers: {} }, resHead);
+  assert.strictEqual(resHead.statusCode, 200);
+  assert.strictEqual(resHead.headers['accept-ranges'], 'bytes');
+  assert.strictEqual(resHead.headers['content-type'], 'audio/mpeg');
+  assert.strictEqual(resHead.headers['content-length'], '987654');
+  assert.strictEqual(resHead.headers['x-content-type-options'], 'nosniff');
+  assert.strictEqual(resHead.ended, true);
+});
+
+test('buildStreamHeaders allowlists headers and validateTelegramFilePath rejects traversal', () => {
+  const headers = buildStreamHeaders({
+    'content-length': '2048',
+    'content-range': 'bytes 0-100/2048',
+    'set-cookie': 'secret=1',
+    'content-security-policy': "default-src 'none'",
+    'transfer-encoding': 'chunked'
+  }, 206, 'music/track_1.mp3');
+  assert.strictEqual(headers['content-length'], '2048');
+  assert.strictEqual(headers['content-range'], 'bytes 0-100/2048');
+  assert.strictEqual(headers['content-type'], 'audio/mpeg');
+  assert.strictEqual(headers['cache-control'], 'private, max-age=3600');
+  assert.strictEqual(headers['x-content-type-options'], 'nosniff');
+  assert.strictEqual(headers['set-cookie'], undefined);
+  assert.strictEqual(headers['content-security-policy'], undefined);
+  assert.strictEqual(headers['transfer-encoding'], undefined);
+
+  const errHeaders = buildStreamHeaders({}, 404, 'music/track_1.mp3');
+  assert.strictEqual(errHeaders['cache-control'], 'no-store');
+
+  assert.strictEqual(validateTelegramFilePath('music/track_1.mp3'), 'music/track_1.mp3');
+  for (const bad of ['', '../secret', '/etc/passwd', 'music\\track.mp3', 'music/a?x=1', 'music//a.mp3']) {
+    assert.throws(() => validateTelegramFilePath(bad), (err) => err.statusCode === 502);
+  }
+});
+
+test('proxyTelegramFile aborts upstream request on client disconnect and rejects on stream error', async () => {
+  // 1. Client disconnect destroys upstream request and resolves cleanly
+  let reqDestroyed = false;
+  let upstreamDestroyed = false;
+  const clientRes = new EventEmitter();
+  clientRes.writableEnded = false;
+  clientRes.destroyed = false;
+  clientRes.writeHead = () => {};
+
+  const mockReq = new EventEmitter();
+  mockReq.destroyed = false;
+  mockReq.end = () => {};
+  mockReq.setTimeout = () => {};
+  mockReq.destroy = () => { reqDestroyed = true; mockReq.destroyed = true; };
+
+  const disconnectPromise = proxyTelegramFile({
+    token: 'tok',
+    filePath: 'music/song.mp3',
+    res: clientRes,
+    requestFn: (_url, _opts, cb) => {
+      const upstream = new EventEmitter();
+      upstream.statusCode = 200;
+      upstream.headers = {};
+      upstream.destroyed = false;
+      upstream.pipe = () => {};
+      upstream.destroy = () => { upstreamDestroyed = true; upstream.destroyed = true; };
+      queueMicrotask(() => {
+        cb(upstream);
+        clientRes.emit('close');
+      });
+      return mockReq;
+    }
+  });
+  await disconnectPromise;
+  assert.strictEqual(reqDestroyed, true);
+  assert.strictEqual(upstreamDestroyed, true);
+
+  // 2. Upstream response error rejects cleanly and destroys response
+  let resDestroyedErr = null;
+  const clientRes2 = new EventEmitter();
+  clientRes2.writableEnded = false;
+  clientRes2.destroyed = false;
+  clientRes2.writeHead = () => {};
+  clientRes2.destroy = (err) => { resDestroyedErr = err; };
+
+  const mockReq2 = new EventEmitter();
+  mockReq2.destroyed = false;
+  mockReq2.end = () => {};
+  mockReq2.setTimeout = () => {};
+  mockReq2.destroy = () => { mockReq2.destroyed = true; };
+
+  await assert.rejects(
+    proxyTelegramFile({
+      token: 'tok',
+      filePath: 'music/song.mp3',
+      res: clientRes2,
+      requestFn: (_url, _opts, cb) => {
+        const upstream = new EventEmitter();
+        upstream.statusCode = 200;
+        upstream.headers = {};
+        upstream.destroyed = false;
+        upstream.pipe = () => {};
+        upstream.destroy = () => { upstream.destroyed = true; };
+        queueMicrotask(() => {
+          cb(upstream);
+          upstream.emit('error', new Error('upstream reset'));
+        });
+        return mockReq2;
+      }
+    }),
+    /upstream reset/
+  );
+  assert.match(resDestroyedErr?.message || '', /upstream reset/);
+});
+
+test('stream handler - caches Telegram file_path across HEAD, GET, and Range requests', async (t) => {
+  const originalEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
   let getFileCalls = 0;
   const streamedRequests = [];
 
   t.after(() => {
     clearTelegramFileCache();
+    resetCatalogCacheForTest();
     globalThis.fetch = originalFetch;
-    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
-    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
   });
 
+  clearTelegramFileCache();
+  resetCatalogCacheForTest();
   process.env.TELEGRAM_BOT_TOKEN = 'stream_cache_token';
-  globalThis.fetch = async () => {
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  globalThis.fetch = setupCatalogFetch(['cache_track_12345'], async () => {
     getFileCalls++;
     return {
       ok: true,
@@ -275,7 +451,7 @@ test('stream handler - caches Telegram file_path across HEAD, GET, and Range req
         }
       })
     };
-  };
+  });
 
   const mockHttpsRequest = createMockHttpsRequest((url, options) => {
     streamedRequests.push({ pathname: url.pathname, range: options.headers?.Range });
@@ -293,6 +469,7 @@ test('stream handler - caches Telegram file_path across HEAD, GET, and Range req
   assert.strictEqual(headRes.headers['accept-ranges'], 'bytes');
   assert.strictEqual(headRes.headers['content-type'], 'audio/mp4');
   assert.strictEqual(headRes.headers['content-length'], '4096');
+  assert.strictEqual(headRes.headers['x-content-type-options'], 'nosniff');
   assert.strictEqual(getFileCalls, 1);
 
   // 2. Initial GET reuses cached file_path (no extra getFile call)
@@ -323,19 +500,24 @@ test('stream handler - caches Telegram file_path across HEAD, GET, and Range req
 });
 
 test('stream handler - deduplicates concurrent getFile calls (single-flight)', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
   let getFileCalls = 0;
 
   t.after(() => {
     clearTelegramFileCache();
+    resetCatalogCacheForTest();
     globalThis.fetch = originalFetch;
-    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
-    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
   });
 
+  clearTelegramFileCache();
+  resetCatalogCacheForTest();
   process.env.TELEGRAM_BOT_TOKEN = 'single_flight_token';
-  globalThis.fetch = async () => {
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  globalThis.fetch = setupCatalogFetch(['concurrent_track_123'], async () => {
     getFileCalls++;
     await new Promise((r) => setTimeout(r, 20));
     return {
@@ -350,7 +532,7 @@ test('stream handler - deduplicates concurrent getFile calls (single-flight)', a
         }
       })
     };
-  };
+  });
 
   const mockHttpsRequest = createMockHttpsRequest(() => ({
     statusCode: 200,
@@ -372,19 +554,24 @@ test('stream handler - deduplicates concurrent getFile calls (single-flight)', a
 });
 
 test('stream handler - evicts stale cached file_path on 404 and retries getFile once', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
   let getFileCalls = 0;
 
   t.after(() => {
     clearTelegramFileCache();
+    resetCatalogCacheForTest();
     globalThis.fetch = originalFetch;
-    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
-    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
   });
 
+  clearTelegramFileCache();
+  resetCatalogCacheForTest();
   process.env.TELEGRAM_BOT_TOKEN = 'stale_retry_token';
-  globalThis.fetch = async () => {
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  globalThis.fetch = setupCatalogFetch(['stale_track_12345'], async () => {
     getFileCalls++;
     const filePath = getFileCalls === 1 ? 'music/expired.mp3' : 'music/fresh.mp3';
     return {
@@ -399,7 +586,7 @@ test('stream handler - evicts stale cached file_path on 404 and retries getFile 
         }
       })
     };
-  };
+  });
 
   const mockHttpsRequest = createMockHttpsRequest((url) => {
     if (url.pathname.endsWith('music/expired.mp3')) {
@@ -451,19 +638,24 @@ test('getCachedTelegramFile - enforces TTL expiration and LRU maxEntries evictio
 });
 
 test('stream handler - uses persistent keepAlive https.Agent and rejects upstream >=400 errors before writing audio headers', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
   let capturedOptions = null;
 
   t.after(() => {
     clearTelegramFileCache();
+    resetCatalogCacheForTest();
     globalThis.fetch = originalFetch;
-    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
-    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
   });
 
+  clearTelegramFileCache();
+  resetCatalogCacheForTest();
   process.env.TELEGRAM_BOT_TOKEN = 'upstream_status_token';
-  globalThis.fetch = async () => ({
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  globalThis.fetch = setupCatalogFetch(['upstream_err_12345'], async () => ({
     ok: true,
     status: 200,
     json: async () => ({
@@ -474,7 +666,7 @@ test('stream handler - uses persistent keepAlive https.Agent and rejects upstrea
         file_size: 1024
       }
     })
-  });
+  }));
 
   const mockHttpsRequest = createMockHttpsRequest((_url, options) => {
     capturedOptions = options;
@@ -487,23 +679,29 @@ test('stream handler - uses persistent keepAlive https.Agent and rejects upstrea
   assert.strictEqual(capturedOptions.agent, telegramHttpsAgent);
   assert.strictEqual(capturedOptions.agent.keepAlive, true);
   assert.strictEqual(res.statusCode, 502);
+  assert.strictEqual(res.headers['cache-control'], 'no-store');
   assert.strictEqual(res.headers['content-type'], undefined);
   assert.match(res.body.error, /status 503/);
 });
 
 test('stream handler - aborts upstream request and response on premature client disconnect', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
 
   t.after(() => {
     clearTelegramFileCache();
+    resetCatalogCacheForTest();
     globalThis.fetch = originalFetch;
-    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
-    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
   });
 
+  clearTelegramFileCache();
+  resetCatalogCacheForTest();
   process.env.TELEGRAM_BOT_TOKEN = 'disconnect_token';
-  globalThis.fetch = async () => ({
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  globalThis.fetch = setupCatalogFetch(['disconnect_track_123'], async () => ({
     ok: true,
     status: 200,
     json: async () => ({
@@ -513,7 +711,7 @@ test('stream handler - aborts upstream request and response on premature client 
         file_path: 'music/long.mp3'
       }
     })
-  });
+  }));
 
   let upstreamReqDestroyed = false;
   let upstreamResDestroyed = false;
@@ -554,14 +752,14 @@ test('stream handler - aborts upstream request and response on premature client 
 });
 
 test('stream handler - returns 504 on upstream stream timeout and getTelegramFile timeout', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
 
   t.after(() => {
     clearTelegramFileCache();
+    resetCatalogCacheForTest();
     globalThis.fetch = originalFetch;
-    if (originalToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
-    else process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
   });
 
   // 1. getFile AbortSignal timeout -> 504
@@ -580,8 +778,13 @@ test('stream handler - returns 504 on upstream stream timeout and getTelegramFil
   );
 
   // 2. Upstream CDN stream timeout -> 504
+  clearTelegramFileCache();
+  resetCatalogCacheForTest();
   process.env.TELEGRAM_BOT_TOKEN = 'stream_timeout_token';
-  globalThis.fetch = async () => ({
+  process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+  globalThis.fetch = setupCatalogFetch(['stream_timeout_123'], async () => ({
     ok: true,
     status: 200,
     json: async () => ({
@@ -591,7 +794,7 @@ test('stream handler - returns 504 on upstream stream timeout and getTelegramFil
         file_path: 'music/stalled.mp3'
       }
     })
-  });
+  }));
 
   let destroyedOnTimeout = false;
   const stalledHttpsRequest = (_url, _options, _cb) => {

@@ -323,6 +323,42 @@ export function formatDuration(seconds) {
     return `${minutes}:${remainder}`;
 }
 
+export function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+const SONG_THUMB_FALLBACK_HTML = `
+            <div class="song-thumb-fallback">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M9 18V5l12-2v13"></path>
+                    <circle cx="6" cy="18" r="3"></circle>
+                    <circle cx="18" cy="16" r="3"></circle>
+                </svg>
+            </div>
+        `;
+
+const TRACK_THUMB_FALLBACK_HTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+
+function bindCoverFallback(container, fallbackHtml, fallbackText = null) {
+    if (!container || typeof container.querySelector !== 'function') return;
+    const img = container.querySelector('img[data-cover-fallback]');
+    if (!img || typeof img.addEventListener !== 'function') return;
+    img.addEventListener('error', () => {
+        const parent = img.parentElement;
+        if (!parent) return;
+        if (fallbackText !== null) {
+            parent.textContent = fallbackText;
+        } else {
+            parent.innerHTML = fallbackHtml;
+        }
+    }, { once: true });
+}
+
 export function getSongThumbHtml(song, isActive, isPlaying) {
     if (isActive && isPlaying) {
         return `
@@ -335,18 +371,10 @@ export function getSongThumbHtml(song, isActive, isPlaying) {
         `;
     } else if (song && song.coverFileId) {
         return `
-            <img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='<div class=\\'song-thumb-fallback\\'><svg width=\\'20\\' height=\\'20\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'2\\' stroke-linecap=\\'round\\' stroke-linejoin=\\'round\\'><path d=\\'M9 18V5l12-2v13\\'></path><circle cx=\\'6\\' cy=\\'18\\' r=\\'3\\'></circle><circle cx=\\'18\\' cy=\\'16\\' r=\\'3\\'></circle></svg></div>'">
+            <img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="song">
         `;
     } else {
-        return `
-            <div class="song-thumb-fallback">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M9 18V5l12-2v13"></path>
-                    <circle cx="6" cy="18" r="3"></circle>
-                    <circle cx="18" cy="16" r="3"></circle>
-                </svg>
-            </div>
-        `;
+        return SONG_THUMB_FALLBACK_HTML;
     }
 }
 
@@ -456,12 +484,20 @@ function updateNowPlaying(song) {
     if (elements.totalTime) elements.totalTime.textContent = formatDuration(song.duration);
 
     if (elements.albumArtPlaceholder) {
+        elements.albumArtPlaceholder.innerHTML = '';
         if (song.coverFileId) {
-            elements.albumArtPlaceholder.innerHTML = `
-                <img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML=''">
-            `;
-        } else {
-            elements.albumArtPlaceholder.innerHTML = '';
+            if (typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof elements.albumArtPlaceholder.appendChild === 'function') {
+                const img = document.createElement('img');
+                img.src = `/api/cover?file_id=${encodeURIComponent(song.coverFileId)}`;
+                img.alt = '';
+                img.addEventListener('error', () => {
+                    if (elements.albumArtPlaceholder) elements.albumArtPlaceholder.innerHTML = '';
+                }, { once: true });
+                elements.albumArtPlaceholder.appendChild(img);
+            } else {
+                elements.albumArtPlaceholder.innerHTML = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="album">`;
+                bindCoverFallback(elements.albumArtPlaceholder, '');
+            }
         }
     }
     notifyStateChange('track');
@@ -653,6 +689,15 @@ function renderArtistAvatar(artist, container, isLarge = false) {
     const avatarDiv = document.createElement('div');
     avatarDiv.className = `artist-avatar ${isLarge ? 'artist-avatar-large' : ''}`;
 
+    const setInitialsFallback = () => {
+        avatarDiv.style.background = getArtistGradient(artist.name);
+        avatarDiv.innerHTML = '';
+        const span = document.createElement('span');
+        span.className = 'artist-initials';
+        span.textContent = getArtistInitials(artist.name);
+        avatarDiv.appendChild(span);
+    };
+
     if (artist.covers && artist.covers.length > 0) {
         const coverId = artist.covers[0];
         const img = document.createElement('img');
@@ -661,13 +706,11 @@ function renderArtistAvatar(artist, container, isLarge = false) {
         img.onerror = function() {
             // Fallback to initial gradient if image fails to load
             this.remove();
-            avatarDiv.style.background = getArtistGradient(artist.name);
-            avatarDiv.innerHTML = `<span class="artist-initials">${getArtistInitials(artist.name)}</span>`;
+            setInitialsFallback();
         };
         avatarDiv.appendChild(img);
     } else {
-        avatarDiv.style.background = getArtistGradient(artist.name);
-        avatarDiv.innerHTML = `<span class="artist-initials">${getArtistInitials(artist.name)}</span>`;
+        setInitialsFallback();
     }
 
     container.appendChild(avatarDiv);
@@ -731,7 +774,7 @@ export function renderArtistsGrid(artists) {
         const infoDiv = document.createElement('div');
         infoDiv.className = 'artist-card-info';
         infoDiv.innerHTML = `
-            <span class="artist-card-name">${artist.name}</span>
+            <span class="artist-card-name">${escapeHtml(artist.name)}</span>
             <span class="artist-card-count">${artist.songs.length} song${artist.songs.length === 1 ? '' : 's'}</span>
         `;
 
@@ -871,29 +914,34 @@ export function renderArtistTracks(artist) {
 
         let thumbHtml = '';
         if (song.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='<svg width=\\'16\\' height=\\'16\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'2\\'><path d=\\'M9 18V5l12-2v13\\'></path></svg>'">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="track">`;
         } else {
-            thumbHtml = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = TRACK_THUMB_FALLBACK_HTML;
         }
+
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || artist.name);
+        const safeActionTitle = escapeHtml(song.title || 'Track');
 
         li.innerHTML = `
             <div class="col-num track-index">${numHtml}</div>
             <div class="col-title track-title-cell">
                 <div class="track-thumb">${thumbHtml}</div>
                 <div class="track-meta">
-                    <span class="track-name">${song.title || 'Untitled'}</span>
-                    <span class="track-artist">${song.performer || artist.name}</span>
+                    <span class="track-name">${safeTitle}</span>
+                    <span class="track-artist">${safeArtist}</span>
                 </div>
             </div>
             <div class="col-album track-album-cell">Single</div>
             <div class="col-date track-date-cell">Added recently</div>
             <div class="col-time track-time-cell">${formatDuration(song.duration)}</div>
             <div class="col-actions track-actions-cell">
-                <button class="track-action-btn add-to-queue-btn" type="button" title="Add to Queue" aria-label="Add &quot;${song.title || 'Track'}&quot; to queue">
+                <button class="track-action-btn add-to-queue-btn" type="button" title="Add to Queue" aria-label="Add &quot;${safeActionTitle}&quot; to queue">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                 </button>
             </div>
         `;
+        bindCoverFallback(li, TRACK_THUMB_FALLBACK_HTML);
 
         li.querySelector('.track-title-cell').addEventListener('click', () => {
             playSongFromArtist(artist, displayIdx);
@@ -1051,7 +1099,7 @@ function renderArtistsList(artists) {
         const infoDiv = document.createElement('div');
         infoDiv.className = 'artist-list-info';
         infoDiv.innerHTML = `
-            <span class="artist-list-name">${artist.name}</span>
+            <span class="artist-list-name">${escapeHtml(artist.name)}</span>
             <span class="artist-list-count">${artist.songs.length} song${artist.songs.length === 1 ? '' : 's'}</span>
         `;
 
@@ -1141,16 +1189,14 @@ function loadPlayHistory() {
     try {
         const saved = localStorage.getItem('murex_play_history');
         if (saved) {
-            state.playHistory = JSON.parse(saved);
+            const parsed = JSON.parse(saved);
+            state.playHistory = Array.isArray(parsed) ? parsed : [];
+        } else {
+            state.playHistory = [];
         }
     } catch (err) {
         console.warn('Error loading play history:', err);
         state.playHistory = [];
-    }
-
-    // Seed realistic initial play history if empty to show rich insights right away
-    if (!state.playHistory || state.playHistory.length === 0) {
-        seedInitialPlayHistory();
     }
 }
 
@@ -1161,34 +1207,6 @@ function savePlayHistory() {
     } catch (err) {
         console.warn('Error saving play history:', err);
     }
-}
-
-function seedInitialPlayHistory() {
-    if (!state.songs || state.songs.length === 0) return;
-    const history = [];
-    const now = Date.now();
-    const DAY = 24 * 60 * 60 * 1000;
-
-    // Generate 35 listening events across the past 30 days
-    for (let i = 0; i < 35; i++) {
-        const songIndex = (i * 3 + (i % 2)) % state.songs.length;
-        const song = state.songs[songIndex];
-        const daysAgo = (35 - i) * 0.8;
-        const timestamp = now - Math.floor(daysAgo * DAY) - Math.floor(Math.random() * 3600000 * 8);
-
-        history.push({
-            songId: song.file_id || `song_${songIndex}`,
-            title: song.title || 'Untitled Track',
-            performer: song.performer || 'Unknown Artist',
-            album: 'Single',
-            duration: song.duration || 210,
-            coverFileId: song.coverFileId || null,
-            timestamp: timestamp
-        });
-    }
-
-    state.playHistory = history;
-    savePlayHistory();
 }
 
 function logPlayEvent(song) {
@@ -1468,7 +1486,7 @@ export function renderPlaylistsHub() {
         const infoDiv = document.createElement('div');
         infoDiv.className = 'card-info';
         infoDiv.innerHTML = `
-            <span class="card-title">${pl.title || 'Untitled Playlist'}</span>
+            <span class="card-title">${escapeHtml(pl.title || 'Untitled Playlist')}</span>
             <span class="card-count">${(pl.songs || []).length} tracks</span>
         `;
 
@@ -1648,35 +1666,40 @@ export function renderPlaylistTracks() {
         // Cover thumb
         let thumbHtml = '';
         if (song.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='<svg width=\\'16\\' height=\\'16\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'2\\'><path d=\\'M9 18V5l12-2v13\\'></path></svg>'">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="track">`;
         } else {
-            thumbHtml = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = TRACK_THUMB_FALLBACK_HTML;
         }
+
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || 'Unknown Artist');
+        const safeActionTitle = escapeHtml(song.title || 'Track');
 
         li.innerHTML = `
             <div class="col-num track-index">${numHtml}</div>
             <div class="col-title track-title-cell">
                 <div class="track-thumb">${thumbHtml}</div>
                 <div class="track-meta">
-                    <span class="track-name">${song.title || 'Untitled'}</span>
-                    <span class="track-artist">${song.performer || 'Unknown Artist'}</span>
+                    <span class="track-name">${safeTitle}</span>
+                    <span class="track-artist">${safeArtist}</span>
                 </div>
             </div>
             <div class="col-album track-album-cell">Single</div>
             <div class="col-date track-date-cell">Added recently</div>
             <div class="col-time track-time-cell">${formatDuration(song.duration)}</div>
             <div class="col-actions track-actions-cell">
-                <button class="track-action-btn move-up-btn" type="button" title="Move Up" aria-label="Move &quot;${song.title || 'Track'}&quot; up" ${originalIndexInPl === 0 ? 'disabled style="opacity:0.2;"' : ''}>
+                <button class="track-action-btn move-up-btn" type="button" title="Move Up" aria-label="Move &quot;${safeActionTitle}&quot; up" ${originalIndexInPl === 0 ? 'disabled style="opacity:0.2;"' : ''}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"></polyline></svg>
                 </button>
-                <button class="track-action-btn move-down-btn" type="button" title="Move Down" aria-label="Move &quot;${song.title || 'Track'}&quot; down" ${originalIndexInPl === pl.songs.length - 1 ? 'disabled style="opacity:0.2;"' : ''}>
+                <button class="track-action-btn move-down-btn" type="button" title="Move Down" aria-label="Move &quot;${safeActionTitle}&quot; down" ${originalIndexInPl === pl.songs.length - 1 ? 'disabled style="opacity:0.2;"' : ''}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
                 </button>
-                <button class="track-action-btn danger remove-track-btn" type="button" title="Remove from playlist" aria-label="Remove &quot;${song.title || 'Track'}&quot; from playlist">
+                <button class="track-action-btn danger remove-track-btn" type="button" title="Remove from playlist" aria-label="Remove &quot;${safeActionTitle}&quot; from playlist">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                 </button>
             </div>
         `;
+        bindCoverFallback(li, TRACK_THUMB_FALLBACK_HTML);
 
         // Click to play
         li.querySelector('.track-title-cell').addEventListener('click', () => {
@@ -1751,21 +1774,27 @@ function renderPlaylistRecommendations() {
         const li = document.createElement('li');
         li.className = 'rec-item';
 
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || 'Unknown Artist');
+        const safeRecActionTitle = escapeHtml(song.title || 'song');
+        const recFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+
         li.innerHTML = `
             <div class="rec-info">
                 <div class="track-thumb" style="width:36px; height:36px;">
-                    ${song.coverFileId ? `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="">` : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`}
+                    ${song.coverFileId ? `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="rec">` : recFallbackSvg}
                 </div>
                 <div class="track-meta">
-                    <span class="track-name" style="font-size:13px;">${song.title || 'Untitled'}</span>
-                    <span class="track-artist" style="font-size:11px;">${song.performer || 'Unknown Artist'}</span>
+                    <span class="track-name" style="font-size:13px;">${safeTitle}</span>
+                    <span class="track-artist" style="font-size:11px;">${safeArtist}</span>
                 </div>
             </div>
-            <button class="rec-add-btn" type="button" aria-label="Add ${song.title || 'song'} to playlist">
+            <button class="rec-add-btn" type="button" aria-label="Add ${safeRecActionTitle} to playlist">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                 <span>Add</span>
             </button>
         `;
+        bindCoverFallback(li, recFallbackSvg);
 
         li.querySelector('.rec-add-btn').addEventListener('click', () => {
             addSongToPlaylist(pl, song);
@@ -1961,14 +1990,16 @@ function renderAddSongsModal() {
         const li = document.createElement('li');
         li.className = 'modal-song-item';
 
+        const safeTitle = escapeHtml(song.title || 'Untitled');
+        const safeArtist = escapeHtml(song.performer || 'Unknown');
         const ariaLabel = isAdded
-            ? `Remove &quot;${song.title || 'Untitled'}&quot; from playlist`
-            : `Add &quot;${song.title || 'Untitled'}&quot; to playlist`;
+            ? `Remove &quot;${safeTitle}&quot; from playlist`
+            : `Add &quot;${safeTitle}&quot; to playlist`;
 
         li.innerHTML = `
             <div class="track-meta">
-                <span class="track-name" style="font-size:14px; font-weight:600;">${song.title || 'Untitled'}</span>
-                <span class="track-artist" style="font-size:12px; color:var(--ink-muted);">${song.performer || 'Unknown'}</span>
+                <span class="track-name" style="font-size:14px; font-weight:600;">${safeTitle}</span>
+                <span class="track-artist" style="font-size:12px; color:var(--ink-muted);">${safeArtist}</span>
             </div>
             <button class="action-btn ${isAdded ? 'secondary-action-btn' : 'primary-action-btn'}" type="button" aria-label="${ariaLabel}" style="font-size:12px; padding:4px 12px;">
                 ${isAdded ? '✓ Added' : '+ Add'}
@@ -2031,6 +2062,7 @@ function updateSongsListPlaybackState() {
     if (!song) return;
     const isPlaying = elements.audio && !elements.audio.paused && !elements.audio.ended;
     thumbWrapper.innerHTML = getSongThumbHtml(song, true, isPlaying);
+    bindCoverFallback(thumbWrapper, SONG_THUMB_FALLBACK_HTML);
 }
 
 export function renderSongsList() {
@@ -2061,10 +2093,11 @@ export function renderSongsList() {
                 ${thumbHtml}
             </div>
             <div class="song-info">
-                <span class="song-name">${songTitle}</span>
+                <span class="song-name">${escapeHtml(songTitle)}</span>
                 <span class="song-duration">${formatDuration(song.duration)}</span>
             </div>
         `;
+        bindCoverFallback(li, SONG_THUMB_FALLBACK_HTML);
 
         const playTrack = () => {
             startSong(originalIndex);
@@ -3037,7 +3070,10 @@ async function refreshCatalog() {
             throw new Error(payload?.error || `Server error (${response.status})`);
         }
 
-        const newSongs = Array.isArray(payload) ? payload.slice().reverse() : [];
+        const rawSongs = Array.isArray(payload) ? payload : (Array.isArray(payload?.songs) ? payload.songs : []);
+        const isThrottled = Boolean(payload?.throttled) || response.headers?.get?.('X-Throttled') === 'true';
+        const isTruncated = Boolean(payload?.truncated);
+        const newSongs = rawSongs.slice().reverse();
         const prevCount = state.songs.length;
         const currentFileId = getCurrentSong()?.file_id;
         state.songs = newSongs;
@@ -3072,7 +3108,13 @@ async function refreshCatalog() {
         if (iconEl) iconEl.outerHTML = successIconSvg;
 
         const addedCount = Math.max(0, newSongs.length - prevCount);
-        showToast(addedCount > 0 ? `Synced ${addedCount} new track${addedCount === 1 ? '' : 's'}` : 'Library up to date');
+        if (isThrottled) {
+            showToast('Refreshed recently — try again shortly');
+        } else if (isTruncated) {
+            showToast(addedCount > 0 ? `Synced ${addedCount} new track${addedCount === 1 ? '' : 's'} (more pending)` : 'Partial sync complete — refresh again for more');
+        } else {
+            showToast(addedCount > 0 ? `Synced ${addedCount} new track${addedCount === 1 ? '' : 's'}` : 'Library up to date');
+        }
 
         setTimeout(() => {
             const currentIcon = btn.querySelector('.refresh-icon');
@@ -3209,22 +3251,24 @@ function renderTopArtistsList(events) {
         const li = document.createElement('li');
         li.className = 'top-ranked-item';
 
+        const initials = getArtistInitials(artist.name);
         let avatarHtml = '';
         if (artist.coverFileId) {
-            avatarHtml = `<img src="/api/cover?file_id=${encodeURIComponent(artist.coverFileId)}" alt="" onerror="this.parentElement.innerHTML='${getArtistInitials(artist.name)}'">`;
+            avatarHtml = `<img src="/api/cover?file_id=${encodeURIComponent(artist.coverFileId)}" alt="" data-cover-fallback="initials">`;
         } else {
-            avatarHtml = `<span style="font-size:11px; font-weight:700;">${getArtistInitials(artist.name)}</span>`;
+            avatarHtml = `<span style="font-size:11px; font-weight:700;">${escapeHtml(initials)}</span>`;
         }
 
         li.innerHTML = `
             <div class="rank-badge">${idx + 1}</div>
             <div class="top-item-thumb circle">${avatarHtml}</div>
             <div class="top-item-info">
-                <span class="top-item-name">${artist.name}</span>
+                <span class="top-item-name">${escapeHtml(artist.name)}</span>
                 <span class="top-item-sub">${artist.count} play${artist.count === 1 ? '' : 's'}</span>
             </div>
             <div class="top-item-stat">${Math.round(artist.time / 60)}m</div>
         `;
+        bindCoverFallback(li, '', initials);
 
         li.addEventListener('click', () => {
             const foundArtist = getArtistsList().find((a) => a.name === artist.name);
@@ -3267,22 +3311,24 @@ function renderTopSongsList(events) {
         const li = document.createElement('li');
         li.className = 'top-ranked-item';
 
+        const statFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
         let thumbHtml = '';
         if (song.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(song.coverFileId)}" alt="" data-cover-fallback="stat">`;
         } else {
-            thumbHtml = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = statFallbackSvg;
         }
 
         li.innerHTML = `
             <div class="rank-badge">${idx + 1}</div>
             <div class="top-item-thumb">${thumbHtml}</div>
             <div class="top-item-info">
-                <span class="top-item-name">${song.title}</span>
-                <span class="top-item-sub">${song.performer}</span>
+                <span class="top-item-name">${escapeHtml(song.title)}</span>
+                <span class="top-item-sub">${escapeHtml(song.performer)}</span>
             </div>
             <div class="top-item-stat">${song.count} plays</div>
         `;
+        bindCoverFallback(li, statFallbackSvg);
 
         li.addEventListener('click', () => {
             const songIndex = state.songs.findIndex((s) => s.file_id === song.songId || s.title === song.title);
@@ -3326,22 +3372,24 @@ function renderTopAlbumsList(events) {
         const li = document.createElement('li');
         li.className = 'top-ranked-item';
 
+        const statFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
         let thumbHtml = '';
         if (album.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(album.coverFileId)}" alt="">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(album.coverFileId)}" alt="" data-cover-fallback="stat">`;
         } else {
-            thumbHtml = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = statFallbackSvg;
         }
 
         li.innerHTML = `
             <div class="rank-badge">${idx + 1}</div>
             <div class="top-item-thumb">${thumbHtml}</div>
             <div class="top-item-info">
-                <span class="top-item-name">${album.name}</span>
-                <span class="top-item-sub">${album.artist}</span>
+                <span class="top-item-name">${escapeHtml(album.name)}</span>
+                <span class="top-item-sub">${escapeHtml(album.artist)}</span>
             </div>
             <div class="top-item-stat">${album.count} tracks</div>
         `;
+        bindCoverFallback(li, statFallbackSvg);
 
         fragment.appendChild(li);
     });
@@ -3393,41 +3441,18 @@ function renderActivityVisualization(events) {
     });
     elements.activityChartBars.appendChild(fragment);
 
-    renderGenreBreakdown(events);
+    renderGenreBreakdown();
 }
 
-function renderGenreBreakdown(events) {
+function renderGenreBreakdown() {
     if (!elements.genreBarsContainer) return;
     elements.genreBarsContainer.innerHTML = '';
-
-    const genres = [
-        { name: 'Pop & Grooves', count: Math.ceil(events.length * 0.42) },
-        { name: 'Electronic / Ambient', count: Math.ceil(events.length * 0.28) },
-        { name: 'Indie & Alternative', count: Math.ceil(events.length * 0.18) },
-        { name: 'Hip-Hop & R&B', count: Math.ceil(events.length * 0.12) }
-    ];
-
-    const total = events.length || 1;
-
-    // Bolt Optimization: Batch DOM appends via DocumentFragment to reduce layout reflows.
-    const fragment = document.createDocumentFragment();
-
-    genres.forEach((g) => {
-        const pct = Math.min(Math.round((g.count / total) * 100), 100);
-
-        const row = document.createElement('div');
-        row.className = 'genre-bar-row';
-        row.innerHTML = `
-            <span class="genre-name">${g.name}</span>
-            <div class="genre-track">
-                <div class="genre-fill" style="width: ${pct}%;"></div>
-            </div>
-            <span class="genre-pct">${pct}%</span>
-        `;
-
-        fragment.appendChild(row);
-    });
-    elements.genreBarsContainer.appendChild(fragment);
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const msg = document.createElement('p');
+        msg.style.cssText = 'color: var(--ink-faint); font-size: 12px; margin: 0;';
+        msg.textContent = 'Genre metadata is not available for this library.';
+        elements.genreBarsContainer.appendChild(msg);
+    }
 }
 
 function renderMilestones(events) {
@@ -3702,6 +3727,7 @@ function performSearch(query) {
         infoDiv.appendChild(durationSpan);
 
         li.innerHTML = `<div class="song-thumb-wrapper">${thumbHtml}</div>`;
+        bindCoverFallback(li, SONG_THUMB_FALLBACK_HTML);
         li.appendChild(infoDiv);
 
         const selectResult = () => {
@@ -3774,23 +3800,25 @@ function renderRecentHistory(events) {
         const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 
+        const histFallbackSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
         let thumbHtml = '';
         if (item.coverFileId) {
-            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(item.coverFileId)}" alt="">`;
+            thumbHtml = `<img src="/api/cover?file_id=${encodeURIComponent(item.coverFileId)}" alt="" data-cover-fallback="history">`;
         } else {
-            thumbHtml = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path></svg>`;
+            thumbHtml = histFallbackSvg;
         }
 
         li.innerHTML = `
             <div class="history-item-left">
                 <div class="history-item-thumb">${thumbHtml}</div>
                 <div class="history-item-meta">
-                    <span class="history-item-title">${item.title}</span>
-                    <span class="history-item-artist">${item.performer}</span>
+                    <span class="history-item-title">${escapeHtml(item.title)}</span>
+                    <span class="history-item-artist">${escapeHtml(item.performer)}</span>
                 </div>
             </div>
-            <div class="history-item-time">${dateStr}, ${timeStr}</div>
+            <div class="history-item-time">${escapeHtml(dateStr)}, ${escapeHtml(timeStr)}</div>
         `;
+        bindCoverFallback(li, histFallbackSvg);
 
         li.addEventListener('click', () => {
             const songIndex = state.songs.findIndex((s) => s.file_id === item.songId || s.title === item.title);
@@ -4091,7 +4119,7 @@ function bindEvents() {
                     if (summary.total > 0) {
                         showToast(`Cached ${summary.cached}/${summary.total} tracks in "${pl.title}"`);
                     } else {
-                        showToast('Downloaded for offline listening');
+                        showToast('Playlist marked for offline caching');
                     }
                 });
             } else {
@@ -4100,7 +4128,6 @@ function bindEvents() {
             }
         });
     }
-
     if (elements.plAddSongsBtn) {
         elements.plAddSongsBtn.addEventListener('click', () => {
             openAddSongsModal();
@@ -4128,15 +4155,20 @@ function bindEvents() {
     if (elements.plShareBtn) {
         elements.plShareBtn.addEventListener('click', () => {
             const pl = getActivePlaylist();
-            const shareText = pl ? `Check out "${pl.title}" playlist on Healers!` : 'Check out this playlist!';
-            if (navigator.clipboard) {
+            if (!pl) return;
+            const lines = [`Playlist: ${pl.title || 'Untitled Playlist'}`];
+            (pl.songs || []).forEach((s, idx) => {
+                lines.push(`${idx + 1}. ${s.title || 'Untitled'} — ${s.performer || 'Unknown Artist'}`);
+            });
+            const shareText = lines.join('\n');
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
                 navigator.clipboard.writeText(shareText).then(() => {
-                    showToast('Playlist link copied to clipboard!');
+                    showToast('Playlist tracklist copied to clipboard!');
                 }).catch(() => {
-                    showToast(shareText);
+                    showToast(`Could not copy "${pl.title || 'Playlist'}"`);
                 });
             } else {
-                showToast(shareText);
+                showToast(`Clipboard unavailable for "${pl.title || 'Playlist'}"`);
             }
         });
     }

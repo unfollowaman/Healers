@@ -2137,7 +2137,7 @@ function readPreferredMode() {
     const stored = normalizePlayerMode(localStorage.getItem(MODE_STORAGE_KEY));
     if (stored) return stored;
   } catch (err) {}
-  return 'retro';
+  return '2d';
 }
 
 function savePreferredMode(mode) {

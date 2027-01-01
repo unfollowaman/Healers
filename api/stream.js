@@ -1,9 +1,11 @@
-import https from 'node:https';
 import { requireEnv, validateFileId } from './_lib/utils.js';
+import { isFileIdInCatalog } from './_lib/catalogStore.js';
 import {
+  pickAllowedHeaders,
   getCachedTelegramFile,
   streamTelegramWithRetry,
   telegramHttpsAgent,
+  validateTelegramFilePath,
   DEFAULT_API_TIMEOUT_MS,
   DEFAULT_UPSTREAM_TIMEOUT_MS,
   createTimeoutSignal,
@@ -13,6 +15,14 @@ import {
 export { validateFileId };
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org/bot';
+const STREAM_ALLOWED_HEADERS = [
+  'content-type',
+  'content-length',
+  'content-range',
+  'accept-ranges',
+  'etag',
+  'last-modified'
+];
 
 const AUDIO_CONTENT_TYPES = {
   '.mp3': 'audio/mpeg',
@@ -79,13 +89,19 @@ export async function getTelegramFile(token, fileId, options = {}) {
   return body.result;
 }
 
-function buildAudioHeaders(upstreamHeaders, filePath) {
-  const headers = { ...upstreamHeaders };
-  headers['cache-control'] = 'private, max-age=3600';
+export function buildStreamHeaders(upstreamHeaders, statusCode = 200, filePath = '') {
+  const headers = pickAllowedHeaders(upstreamHeaders, STREAM_ALLOWED_HEADERS);
+  const isOk = statusCode >= 200 && statusCode < 300;
+  headers['cache-control'] = isOk ? 'private, max-age=3600' : 'no-store';
   headers['accept-ranges'] = headers['accept-ranges'] || 'bytes';
-  if (!headers['content-type'] || headers['content-type'] === 'application/octet-stream') {
-    headers['content-type'] = inferAudioContentType(filePath);
+  if (isOk) {
+    if (!headers['content-type'] || headers['content-type'] === 'application/octet-stream') {
+      headers['content-type'] = inferAudioContentType(filePath);
+    }
+  } else {
+    headers['content-type'] = headers['content-type'] || 'application/octet-stream';
   }
+  headers['x-content-type-options'] = 'nosniff';
   return headers;
 }
 
@@ -100,16 +116,24 @@ export default async function handler(req, res, deps = {}) {
     const fileId = req.query?.file_id;
     validateFileId(fileId);
 
-    const httpsRequest = deps.httpsRequest || https.request;
+    const allowed = await isFileIdInCatalog(fileId, 'audio');
+    if (!allowed) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(404).json({ error: 'File not found in catalog.' });
+    }
+
+    const httpsRequest = deps.httpsRequest;
     const agent = deps.agent !== undefined ? deps.agent : telegramHttpsAgent;
     const timeoutMs = Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0 ? deps.timeoutMs : DEFAULT_UPSTREAM_TIMEOUT_MS;
     const fetcher = () => getTelegramFile(token, fileId, { timeoutMs: deps.apiTimeoutMs });
     const { file, fromCache } = await getCachedTelegramFile(token, fileId, fetcher);
+    const safePath = validateTelegramFilePath(file.file_path);
 
     if (req.method === 'HEAD') {
       res.setHeader('Cache-Control', 'private, max-age=3600');
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Content-Type', inferAudioContentType(file.file_path));
+      res.setHeader('Content-Type', inferAudioContentType(safePath));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       if (Number.isFinite(file.file_size) && file.file_size > 0) {
         res.setHeader('Content-Length', String(file.file_size));
       }
@@ -119,7 +143,7 @@ export default async function handler(req, res, deps = {}) {
     await streamTelegramWithRetry({
       token,
       fileId,
-      initialFile: file,
+      initialFile: { ...file, file_path: safePath },
       fromCache,
       fetcher,
       range: req.headers?.range,
@@ -127,10 +151,11 @@ export default async function handler(req, res, deps = {}) {
       httpsRequest,
       agent,
       timeoutMs,
-      buildHeaders: buildAudioHeaders
+      buildHeaders: (upstreamHeaders, filePath, statusCode = 200) => buildStreamHeaders(upstreamHeaders, statusCode, filePath)
     }, res);
   } catch (error) {
     if (!res.headersSent) {
+      res.setHeader('Cache-Control', 'no-store');
       const statusCode = error.statusCode || 500;
       return res.status(statusCode).json({
         error: error.message || 'Unable to stream audio from Telegram.'
