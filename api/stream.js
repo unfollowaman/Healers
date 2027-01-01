@@ -1,10 +1,18 @@
-import https from 'node:https';
 import { requireEnv, validateFileId } from './_lib/utils.js';
+import { isFileIdInCatalog } from './_lib/catalogStore.js';
+import { pickAllowedHeaders, proxyTelegramFile, validateTelegramFilePath } from './_lib/telegram.js';
 
 export { validateFileId };
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org/bot';
-const TELEGRAM_FILE_BASE = 'https://api.telegram.org/file/bot';
+const STREAM_ALLOWED_HEADERS = [
+  'content-type',
+  'content-length',
+  'content-range',
+  'accept-ranges',
+  'etag',
+  'last-modified'
+];
 
 export async function getTelegramFile(token, fileId) {
   const url = new URL(`${TELEGRAM_API_BASE}${token}/getFile`);
@@ -13,7 +21,8 @@ export async function getTelegramFile(token, fileId) {
   const response = await fetch(url, {
     headers: {
       Accept: 'application/json'
-    }
+    },
+    ...(typeof AbortSignal?.timeout === 'function' ? { signal: AbortSignal.timeout(10000) } : {})
   });
   const body = await response.json().catch(() => null);
 
@@ -32,29 +41,14 @@ export async function getTelegramFile(token, fileId) {
   return body.result;
 }
 
-function streamTelegramFile({ token, filePath, range }, res) {
-  return new Promise((resolve, reject) => {
-    const fileUrl = new URL(`${TELEGRAM_FILE_BASE}${token}/${filePath}`);
-    const request = https.request(fileUrl, {
-      method: 'GET',
-      headers: range ? { Range: range } : undefined
-    }, (telegramResponse) => {
-      const headers = { ...telegramResponse.headers };
-      headers['cache-control'] = 'private, max-age=3600';
-      headers['accept-ranges'] = headers['accept-ranges'] || 'bytes';
-      headers['content-type'] = headers['content-type'] || 'audio/mpeg';
-
-      delete headers['set-cookie'];
-      delete headers['content-security-policy'];
-
-      res.writeHead(telegramResponse.statusCode || 200, headers);
-      telegramResponse.pipe(res);
-      telegramResponse.on('end', resolve);
-    });
-
-    request.on('error', reject);
-    request.end();
-  });
+export function buildStreamHeaders(upstreamHeaders, statusCode) {
+  const headers = pickAllowedHeaders(upstreamHeaders, STREAM_ALLOWED_HEADERS);
+  const isOk = statusCode >= 200 && statusCode < 300;
+  headers['cache-control'] = isOk ? 'private, max-age=3600' : 'no-store';
+  headers['accept-ranges'] = headers['accept-ranges'] || 'bytes';
+  headers['content-type'] = headers['content-type'] || (isOk ? 'audio/mpeg' : 'application/octet-stream');
+  headers['x-content-type-options'] = 'nosniff';
+  return headers;
 }
 
 export default async function handler(req, res) {
@@ -68,20 +62,36 @@ export default async function handler(req, res) {
     const fileId = req.query?.file_id;
     validateFileId(fileId);
 
+    const allowed = await isFileIdInCatalog(fileId, 'audio');
+    if (!allowed) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(404).json({ error: 'File not found in catalog.' });
+    }
+
     const file = await getTelegramFile(token, fileId);
+    const safePath = validateTelegramFilePath(file.file_path);
 
     if (req.method === 'HEAD') {
       res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (Number.isFinite(file.file_size) && file.file_size > 0) {
+        res.setHeader('Content-Length', String(file.file_size));
+      }
       return res.status(200).end();
     }
 
-    await streamTelegramFile({
+    await proxyTelegramFile({
       token,
-      filePath: file.file_path,
-      range: req.headers.range
-    }, res);
+      filePath: safePath,
+      range: req.headers?.range,
+      res,
+      buildHeaders: buildStreamHeaders
+    });
   } catch (error) {
     if (!res.headersSent) {
+      res.setHeader('Cache-Control', 'no-store');
       const statusCode = error.statusCode || 500;
       return res.status(statusCode).json({
         error: error.message || 'Unable to stream audio from Telegram.'

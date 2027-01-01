@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import handler from '../api/cover.js';
+import handler, { buildCoverHeaders } from '../api/cover.js';
+import { resetCatalogCacheForTest } from '../api/_lib/catalogStore.js';
 
 function createMockRes() {
   const res = {
@@ -26,6 +27,26 @@ function createMockRes() {
     }
   };
   return res;
+}
+
+function setupCatalogFetch(covers, telegramImpl) {
+  return async (url, options = {}) => {
+    const urlStr = String(url);
+    if (urlStr.includes('mock-upstash.io')) {
+      const body = JSON.parse(options.body || '[]');
+      if (body[1] === 'murex:catalog') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            result: JSON.stringify(covers.map((c, idx) => ({ file_id: `audio_${idx}_12345`, coverFileId: c })))
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: '0' }) };
+    }
+    return telegramImpl(url, options);
+  };
 }
 
 test('cover handler - rejects unsupported HTTP methods', async (t) => {
@@ -73,56 +94,114 @@ test('cover handler - validates file_id parameter and rejects invalid inputs', a
   }
 });
 
-test('cover handler - returns 404 when Telegram getFile fails or returns no file_path', async (t) => {
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+test('cover handler - rejects file_id not present in catalog without calling Telegram', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
+  let telegramCalled = false;
 
   try {
+    resetCatalogCacheForTest();
     process.env.TELEGRAM_BOT_TOKEN = 'test_token';
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
 
-    // Mock Telegram API failure
-    globalThis.fetch = async () => ({
-      ok: false,
-      status: 400,
-      json: async () => ({ ok: false, description: 'Bad Request: file is not found' })
+    globalThis.fetch = setupCatalogFetch(['other_cover_12345'], async () => {
+      telegramCalled = true;
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { file_path: 'thumbnails/x.jpg' } }) };
     });
 
     const res = createMockRes();
     await handler({ method: 'GET', query: { file_id: 'valid_file_id_12345' } }, res);
     assert.strictEqual(res.statusCode, 404);
-    assert.match(res.body.error, /Bad Request: file is not found/);
+    assert.strictEqual(res.headers['cache-control'], 'no-store');
+    assert.strictEqual(telegramCalled, false);
+    assert.match(res.body.error, /not found in catalog/i);
   } finally {
-    process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
     globalThis.fetch = originalFetch;
+    resetCatalogCacheForTest();
   }
 });
 
-test('cover handler - handles HEAD requests and sets immutable cache header', async (t) => {
-  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+test('cover handler - returns 404 when Telegram getFile fails or returns no file_path', async (t) => {
+  const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
 
   try {
+    resetCatalogCacheForTest();
     process.env.TELEGRAM_BOT_TOKEN = 'test_token';
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
 
-    globalThis.fetch = async () => ({
+    globalThis.fetch = setupCatalogFetch(['valid_file_id_12345'], async () => ({
+      ok: false,
+      status: 400,
+      json: async () => ({ ok: false, description: 'Bad Request: file is not found' })
+    }));
+
+    const res = createMockRes();
+    await handler({ method: 'GET', query: { file_id: 'valid_file_id_12345' } }, res);
+    assert.strictEqual(res.statusCode, 404);
+    assert.strictEqual(res.headers['cache-control'], 'no-store');
+    assert.match(res.body.error, /Bad Request: file is not found/);
+  } finally {
+    process.env = originalEnv;
+    globalThis.fetch = originalFetch;
+    resetCatalogCacheForTest();
+  }
+});
+
+test('cover handler - handles HEAD requests and sets content metadata and immutable cache header', async (t) => {
+  const originalEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+
+  try {
+    resetCatalogCacheForTest();
+    process.env.TELEGRAM_BOT_TOKEN = 'test_token';
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.io';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-redis-token';
+
+    globalThis.fetch = setupCatalogFetch(['valid_file_id_12345'], async () => ({
       ok: true,
       status: 200,
       json: async () => ({
         ok: true,
         result: {
           file_id: 'valid_file_id_12345',
-          file_path: 'thumbnails/cover.jpg'
+          file_path: 'thumbnails/cover.jpg',
+          file_size: 4567
         }
       })
-    });
+    }));
 
     const res = createMockRes();
     await handler({ method: 'HEAD', query: { file_id: 'valid_file_id_12345' } }, res);
     assert.strictEqual(res.statusCode, 200);
     assert.strictEqual(res.headers['cache-control'], 'public, max-age=604800, immutable');
+    assert.strictEqual(res.headers['content-type'], 'image/jpeg');
+    assert.strictEqual(res.headers['content-length'], '4567');
+    assert.strictEqual(res.headers['x-content-type-options'], 'nosniff');
     assert.strictEqual(res.ended, true);
   } finally {
-    process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    process.env = originalEnv;
     globalThis.fetch = originalFetch;
+    resetCatalogCacheForTest();
   }
+});
+
+test('buildCoverHeaders - only caches 2xx responses and strips unallowlisted headers', () => {
+  const okHeaders = buildCoverHeaders({
+    'content-length': '1024',
+    'set-cookie': 'a=b',
+    'transfer-encoding': 'chunked'
+  }, 200, 'thumbnails/art.webp');
+  assert.strictEqual(okHeaders['cache-control'], 'public, max-age=604800, immutable');
+  assert.strictEqual(okHeaders['content-type'], 'image/webp');
+  assert.strictEqual(okHeaders['content-length'], '1024');
+  assert.strictEqual(okHeaders['x-content-type-options'], 'nosniff');
+  assert.strictEqual(okHeaders['set-cookie'], undefined);
+  assert.strictEqual(okHeaders['transfer-encoding'], undefined);
+
+  const errHeaders = buildCoverHeaders({ 'content-type': 'text/plain' }, 404, 'thumbnails/art.webp');
+  assert.strictEqual(errHeaders['cache-control'], 'no-store');
 });

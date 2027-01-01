@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { formatDuration, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
+import { formatDuration, escapeHtml, getSongThumbHtml, loadSongs, generateShuffleOrder, state, elements, openAddSongsModal, closeAddSongsModal, renderArtistTracks, renderPlaylistTracks, renderPlaylistsHub, renderArtistsGrid, renderPlaylistDetail, renderArtistDetail, getSortedSongIndices, renderSongsList, getArtistsList, randomInt, recentPlayed, recordPlayedSong, pickShuffleNextIndex, setVolume, toggleMute, moveQueueSong, renderQueueList, playDeviceClickSound, bindDeviceClickSounds, resetDeviceAudioForTest, getPlayerSnapshot, subscribePlayerState, playerActions, setSeekingPreview, seekToSeconds } from '../js/app.js';
 import { Healers3DPlayer, createHealers3DHost, formatTime as format3DTime, normalizePlayerMode } from '../js/device-3d.js';
 import { HealersConsole } from '../js/healers-console.js';
 
@@ -2025,10 +2025,18 @@ test('Healers3DPlayer and createHealers3DHost - WebGL/loader failure triggers gr
     assert.strictEqual(player.disposed, true);
     assert.ok(fallbackErr instanceof Error);
 
-    // 2. Host loader failure triggers retryable 2D fallback (removes is-3d-active, keeps hasWebGLFailed() === false)
+    // 2. Startup in default '2d' mode skips Three.js loader; opting into 3D triggers retryable fallback on CDN error
+    let loadThreeCalls = 0;
     const host = await createHealers3DHost({
-      loadThree: async () => { throw new Error('Three.js CDN unreachable'); }
+      loadThree: async () => {
+        loadThreeCalls++;
+        throw new Error('Three.js CDN unreachable');
+      }
     });
+    assert.strictEqual(loadThreeCalls, 0, 'Default 2d startup must not fetch Three.js');
+    assert.strictEqual(host.getMode(), '2d');
+    await host.setMode('retro');
+    assert.strictEqual(loadThreeCalls, 1);
     assert.strictEqual(host.is3DActive(), false);
     assert.strictEqual(host.hasWebGLFailed(), false);
     assert.strictEqual(host.getFailureInfo().category, 'dependency_load_failed');
@@ -2037,7 +2045,7 @@ test('Healers3DPlayer and createHealers3DHost - WebGL/loader failure triggers gr
     assert.ok(dispatchedEvents.some((e) => e.type === 'healers:3dmodechange'));
     host.destroy();
 
-    // 3. Confirmed host WebGL unavailability marks hasWebGLFailed() === true and webgl_unavailable
+    // 3. Confirmed host WebGL unavailability when activating 3D marks hasWebGLFailed() === true and webgl_unavailable
     const hostWebGL = await createHealers3DHost({
       loadThree: async () => ({
         THREE: {
@@ -2055,6 +2063,7 @@ test('Healers3DPlayer and createHealers3DHost - WebGL/loader failure triggers gr
         OrbitControls: class {}
       })
     });
+    await hostWebGL.setMode('retro');
     assert.strictEqual(hostWebGL.is3DActive(), false);
     assert.strictEqual(hostWebGL.hasWebGLFailed(), true);
     assert.strictEqual(hostWebGL.getFailureInfo().category, 'webgl_unavailable');
@@ -2245,17 +2254,17 @@ test('createHealers3DHost - 3-mode switching (2d / 3d / retro), sync-before-subs
     assert.strictEqual(subListeners.size, 0);
     assert.strictEqual(createdInstances.every((i) => i.disposed), true);
 
-    // Default mode when no stored preference or ?mode= param is set must be 'retro'
+    // Default mode when no stored preference or ?mode= param is set must be '2d'
     delete fakeStorage.data.healers_player_mode;
     failRetroLoad = false;
     const defaultHost = await createHealers3DHost({
       loadThree: async () => ({ THREE: {}, OrbitControls: class {} }),
       loadRetroConsole: () => Promise.resolve({ HealersConsole: MockRetroConsole })
     });
-    assert.strictEqual(defaultHost.getMode(), 'retro');
-    assert.strictEqual(defaultHost.is3DActive(), true);
-    assert.strictEqual(stageAttrs.get('data-player-variant'), 'retro');
-    assert.strictEqual(bodyDataset.playerVariant, 'retro');
+    assert.strictEqual(defaultHost.getMode(), '2d');
+    assert.strictEqual(defaultHost.is3DActive(), false);
+    assert.strictEqual(stageAttrs.has('data-player-variant'), false);
+    assert.strictEqual(bodyDataset.playerVariant, undefined);
     defaultHost.destroy();
   } finally {
     globalThis.document = originalDoc;
@@ -3665,15 +3674,15 @@ test('Step 5 Integration — startup modes, persistence, real Settings/DeviceMen
       return settle(modePromise);
     };
 
-    // 1. Fresh startup defaults to 'retro' (Retro Console) when unset
+    // 1. Fresh startup defaults to '2d' (Basic 2D player, zero CDN/WebGL fetch) when unset
     const hDefault = await settle(createHealers3DHost({
       loadThree: () => Promise.resolve({ THREE: makeStubTHREE(), OrbitControls: StubOrbit }),
       loadRetroConsole: () => Promise.resolve({ HealersConsole })
     }));
-    assert.strictEqual(hDefault.getMode(), 'retro');
-    assert.strictEqual(stageAttrs.get('data-player-variant'), 'retro');
-    assert.strictEqual(modeBtns['retro'].getAttribute('aria-checked'), 'true');
-    assert.strictEqual(statusEl.textContent, 'Retro Console 3D active');
+    assert.strictEqual(hDefault.getMode(), '2d');
+    assert.strictEqual(stageAttrs.has('data-player-variant'), false);
+    assert.strictEqual(modeBtns['2d'].getAttribute('aria-checked'), 'true');
+    assert.strictEqual(statusEl.textContent, 'Basic 2D view active');
     hDefault.destroy();
 
     // 2. Startup ?mode=retro-console alias mounts Retro directly & ?mode=basic normalizes to 2d
@@ -4668,4 +4677,101 @@ test('The One (Phase 4) - real HealersTheOnePlayer host wiring, action callbacks
     globalThis.Image = originalImg;
     globalThis.localStorage = originalStorage;
   }
+});
+
+test('escapeHtml and DOM renderers neutralize XSS payloads and omit inline onerror handlers', () => {
+  assert.strictEqual(escapeHtml(`<img src=x onerror="alert(1)"> & 'test'`), '&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39;test&#39;');
+  assert.strictEqual(escapeHtml(null), '');
+  assert.strictEqual(escapeHtml(undefined), '');
+
+  const payload = `<script>alert("x")</script>'&`;
+  const expectedEscaped = escapeHtml(payload);
+
+  const thumb = getSongThumbHtml({ coverFileId: 'cov_1234567890' }, false, false);
+  assert.strictEqual(/\bonerror\s*=/i.test(thumb), false, 'getSongThumbHtml must not emit inline onerror attribute');
+
+  const appSrc = fs.readFileSync('js/app.js', 'utf8');
+  assert.strictEqual(/onerror\s*=\s*["']/i.test(appSrc), false, 'js/app.js must not contain inline HTML onerror attributes');
+
+  class MockElement {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.className = '';
+      this.innerHTML = '';
+      this.style = {};
+      this.attrs = new Map();
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    appendChild(child) {
+      if (child.isFragment) this.children.push(...child.children);
+      else this.children.push(child);
+    }
+    querySelector() { return { addEventListener: () => {} }; }
+    querySelectorAll() { return []; }
+    addEventListener() {}
+  }
+
+  class MockDocumentFragment {
+    constructor() { this.isFragment = true; this.children = []; }
+    appendChild(child) { this.children.push(child); }
+  }
+
+  const originalDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new MockElement(tag),
+    createDocumentFragment: () => new MockDocumentFragment()
+  };
+
+  try {
+    const xssSong = { file_id: 'f1_1234567890', title: payload, performer: payload, duration: 120, coverFileId: 'c1_1234567890' };
+    state.songs = [xssSong];
+    state.currentIndex = 0;
+
+    elements.songsList = new MockElement('ul');
+    renderSongsList();
+    assert.ok(elements.songsList.children[0].innerHTML.includes(expectedEscaped));
+    assert.strictEqual(elements.songsList.children[0].innerHTML.includes('<script>'), false);
+
+    elements.artistTrackList = new MockElement('ul');
+    renderArtistTracks({ name: payload, songs: [xssSong] });
+    assert.ok(elements.artistTrackList.children[0].innerHTML.includes(expectedEscaped));
+    assert.strictEqual(elements.artistTrackList.children[0].innerHTML.includes('<script>'), false);
+
+    elements.playlistsGrid = new MockElement('div');
+    state.playlists = [{ id: 'pl_xss', title: payload, songs: [xssSong] }];
+    renderPlaylistsHub();
+    const plCardInfo = elements.playlistsGrid.children[0].children[1];
+    assert.ok(plCardInfo.innerHTML.includes(expectedEscaped));
+    assert.strictEqual(plCardInfo.innerHTML.includes('<script>'), false);
+
+    elements.artistsGrid = new MockElement('div');
+    renderArtistsGrid([{ name: payload, songs: [xssSong], covers: [] }]);
+    const artistCardInfo = elements.artistsGrid.children[0].children[1];
+    assert.ok(artistCardInfo.innerHTML.includes(expectedEscaped));
+    assert.strictEqual(artistCardInfo.innerHTML.includes('<script>'), false);
+
+    elements.plTrackList = new MockElement('ul');
+    elements.plEmptyState = { classList: { add: () => {}, remove: () => {} } };
+    state.activePlaylistId = 'pl_xss';
+    state.playlistSearchQuery = '';
+    state.playlistSortOrder = 'custom';
+    renderPlaylistTracks();
+    assert.ok(elements.plTrackList.children[0].innerHTML.includes(expectedEscaped));
+    assert.strictEqual(elements.plTrackList.children[0].innerHTML.includes('<script>'), false);
+  } finally {
+    globalThis.document = originalDoc;
+  }
+});
+
+test('fake offline mode, fabricated play history seeding, and hardcoded genres are removed', () => {
+  const html = fs.readFileSync('index.html', 'utf8');
+  const appSrc = fs.readFileSync('js/app.js', 'utf8');
+
+  assert.strictEqual(html.includes('id="pl-offline-btn"'), false, 'Fake offline button must be removed from index.html');
+  assert.strictEqual(html.includes('id="genre-bars-container"'), false, 'Fake genre distribution card must be removed from index.html');
+  assert.strictEqual(appSrc.includes('seedInitialPlayHistory'), false, 'Fake play history seeder must be removed');
+  assert.strictEqual(appSrc.includes('Downloaded for offline listening'), false, 'Fake offline toast must be removed');
+  assert.strictEqual(appSrc.includes('Pop & Grooves'), false, 'Hardcoded fake genres must be removed');
+  assert.strictEqual(appSrc.includes('Playlist link copied to clipboard!'), false, 'Misleading share-link toast must be removed');
 });
